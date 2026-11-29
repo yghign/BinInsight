@@ -1089,7 +1089,7 @@ export const GLOSSARY: GlossEntry[] = [
     aliases: ['撞库', '凭证填充', 'Credential Stuffing'],
     anchor: '/reference/glossary#credential-stuffing',
     detail: '与爆破不同：撞库用的是真实泄露组合，不是随机猜。',
-    related: ['weak-password', 'brute-force'],
+    related: ['password-policy', 'brute-force'],
   },
   {
     id: 'password-policy',
@@ -1099,7 +1099,7 @@ export const GLOSSARY: GlossEntry[] = [
     aliases: ['口令策略', '密码策略', '强度要求'],
     anchor: '/reference/glossary#password-policy',
     detail: '只在前端校验无效，须服务端强制。',
-    related: ['weak-password'],
+    related: ['credential-stuffing'],
   },
   {
     id: 'rate-limiting',
@@ -1527,7 +1527,7 @@ export const GLOSSARY: GlossEntry[] = [
     aliases: ['状态机', '状态迁移', 'State Machine'],
     anchor: '/reference/glossary#state-machine',
     detail: '流程绕过的根治是把合法迁移写进服务端。',
-    related: ['workflow-bypass', 'workflow-defect'],
+    related: ['workflow-defect'],
   },
   {
     id: 'idempotency',
@@ -1537,7 +1537,7 @@ export const GLOSSARY: GlossEntry[] = [
     aliases: ['幂等', '幂等键', 'Idempotency', '去重'],
     anchor: '/reference/glossary#idempotency',
     detail: '幂等键（requestId/流水号）+ 唯一约束；前端防重只是体验优化。',
-    related: ['idempotency-missing', 'business-race'],
+    related: ['replay-attack', 'business-race'],
   },
   {
     id: 'business-race',
@@ -1557,7 +1557,7 @@ export const GLOSSARY: GlossEntry[] = [
     aliases: ['参数篡改', '价格篡改', '金额篡改'],
     anchor: '/reference/glossary#parameter-tampering',
     detail: '钱的数量必须是服务端的结论；客户端只传标识。',
-    related: ['business-logic', 'payment-logic'],
+    related: ['business-logic'],
   },
   {
     id: 'replay-attack',
@@ -1567,7 +1567,7 @@ export const GLOSSARY: GlossEntry[] = [
     aliases: ['重放攻击', 'Replay Attack', '回调重放'],
     anchor: '/reference/glossary#replay-attack',
     detail: '与幂等一体两面：重放是攻击，幂等是防御。',
-    related: ['idempotency', 'payment-logic'],
+    related: ['idempotency'],
   },
   {
     id: 'workflow-defect',
@@ -1577,7 +1577,7 @@ export const GLOSSARY: GlossEntry[] = [
     aliases: ['工作流缺陷', '流程缺陷', '审批流缺陷'],
     anchor: '/reference/glossary#workflow-defect',
     detail: '制衡要强制：职责分离、流程固定、审后锁定。',
-    related: ['workflow-bypass', 'approval-bypass'],
+    related: ['state-machine', 'authorization'],
   },
 
   // ── 信息泄露与配置术语（docs/17 v2；共 10 条）──
@@ -1679,7 +1679,7 @@ export const GLOSSARY: GlossEntry[] = [
     aliases: ['日志脱敏', '敏感信息脱敏'],
     anchor: '/reference/glossary#log-masking',
     detail: '脱敏 + 监控台鉴权隔离，两面都要。',
-    related: ['log-monitoring-leak', 'info-leak'],
+    related: ['info-leak'],
   },
 
   // ── 组件、依赖与供应链术语（docs/18 v2；共 9 条）──
@@ -1947,6 +1947,47 @@ export const GLOSSARY: GlossEntry[] = [
     detail: 'FIM+基线比对+EDR；杀进程≠清持久化。',
     related: ['lateral-movement', 'os-privesc'],
   },
+
+  // ── 网络与传输（批次 14，7 条）──
+  { id: 'mitm', term: '嗅探与中间人', plain: '把自己插到你和服务器之间的链路上，地址、证书、路由都可能由他说了算；加密是唯一分界线。', level: 'l8', aliases: ['中间人攻击', 'MITM', '嗅探'], anchor: '/reference/glossary#mitm', detail: '与 10.6 分工：10.6 是站内证书配置，本条是链路被劫持。', related: ['tls-misconfig', 'session-hijack'] },
+  { id: 'session-hijack', term: '会话劫持', plain: '会话凭证在明文链路被侧录走，攻击者不用密码就能顶着你的身份办事。', level: 'l8', aliases: ['会话劫持', 'Cookie 侧录'], anchor: '/reference/glossary#session-hijack', detail: '与 3.2 分工：3.2 管会话生命周期，本条管凭证在路上丢了。', related: ['session', 'mitm'] },
+  { id: 'layer2-attack', term: '二层攻击', plain: '交换机以为同段都是自己人——VLAN 能跳、STP 根能被抢、CAM 表能被灌满、LLMNR 能被投毒。', level: 'l8', aliases: ['二层攻击', 'VLAN 跳跃', 'LLMNR 投毒'], anchor: '/reference/glossary#layer2-attack', detail: '端口安全+BPDU Guard+禁 LLMNR+DHCP Snooping。', related: ['mitm', 'session-hijack'] },
+  { id: 'wireless-security', term: '无线安全', plain: '无线把物理接入变成「谁信号强谁进来」——WEP 秒破、弱 PSK 可离线爆破、同名热点可冒充。', level: 'l8', aliases: ['无线安全', 'WiFi 安全', 'WPA 破解'], anchor: '/reference/glossary#wireless-security', detail: 'WPA3/Enterprise+校验证书+关 WPS+802.11w。', related: ['mitm', 'layer2-attack'] },
+  { id: 'dos', term: '拒绝服务', plain: '带宽/半连接队列/连接池/CPU/配额，打满任一种服务就不可用；Slowloris 靠占满连接池而非量大。', level: 'l8', aliases: ['拒绝服务', 'DoS', 'DDoS', 'Slowloris'], anchor: '/reference/glossary#dos', detail: 'ReDoS（6.6）是应用型子类；清洗+SYN Cookie+限流+超时。', related: ['redos', 'rate-limiting'] },
+  { id: 'service-exposure', term: '服务暴露与弱协议', plain: '数据库/缓存/远程管理/明文旧协议裸露在公网时，攻击者连「登录」都省了。', level: 'l8', aliases: ['服务暴露', '弱协议', '未授权服务'], anchor: '/reference/glossary#service-exposure', detail: '与 8.5 凭证、4.4 端点分工：本条是端口协议裸奔。', related: ['default-credentials', 'forced-browsing'] },
+  { id: 'route-hijack', term: '路由与协议劫持', plain: 'BGP 信邻居公告、IPv6 主机信 RA、DNS 缓存信第一个答案——流量被规模化导向攻击者。', level: 'l8', aliases: ['路由劫持', 'BGP 劫持', 'DNS 缓存投毒'], anchor: '/reference/glossary#route-hijack', detail: 'RPKI+前缀过滤+RA Guard+DNSSEC；是 MITM 的上游规模化版。', related: ['mitm', 'wireless-security'] },
+
+  // ── 移动端与客户端（批次 15，6 条）──
+  { id: 'android-component', term: 'Android 组件暴露', plain: 'Activity/Service/Receiver/Provider 导出后任何 App 都能调，内部页面与数据被直开。', level: 'l8', aliases: ['组件导出', 'exported 组件'], anchor: '/reference/glossary#android-component', detail: 'exported=false+调用方权限+Provider 路径白名单+PendingIntent IMMUTABLE。', related: ['forced-browsing', 'webview-flaw'] },
+  { id: 'webview-flaw', term: 'WebView 缺陷', plain: 'WebView 加载不可信页面又暴露 JS 接口时，网页脚本能调原生能力——XSS 升级为原生操作。', level: 'l8', aliases: ['WebView 漏洞', 'JS 桥'], anchor: '/reference/glossary#webview-flaw', detail: 'URL 白名单+只暴露必要方法+关文件访问+scheme 白名单。', related: ['xss', 'android-component'] },
+  { id: 'client-insecure-storage', term: '客户端不安全存储', plain: 'Token/身份证/密码明文进 SharedPreferences、外存或日志时，设备上谁都能读走。', level: 'l8', aliases: ['明文存储', '日志泄露'], anchor: '/reference/glossary#client-insecure-storage', detail: 'Keystore/Keychain+加密+Release 关调试日志+禁外存。', related: ['client-storage-leak', 'tls-misconfig'] },
+  { id: 'app-secret-exposure', term: 'App 硬编码与接口暴露', plain: '包里硬编码密钥还很糟，签名算法被逆出更糟——攻击者能自己造合法请求。', level: 'l8', aliases: ['App 硬编码', '接口签名逆出'], anchor: '/reference/glossary#app-secret-exposure', detail: '不持长期密钥+服务端签名+动态下发+风控设备绑定。', related: ['hardcoded-secret', 'client-insecure-storage'] },
+  { id: 'hardening-bypass', term: '加固对抗', plain: 'Root 检测/反调试/混淆加壳只提高成本——客户端所有校验都能被绕，边界必须在服务端。', level: 'l8', aliases: ['反调试绕过', 'Root 检测绕过'], anchor: '/reference/glossary#hardening-bypass', detail: '方法论：混淆是纵深不是边界；服务端做关键判断。', related: ['tls-misconfig', 'app-secret-exposure'] },
+  { id: 'ios-desktop-client', term: 'iOS 与桌面客户端', plain: 'iOS 的 URL Scheme 会被抢、ATS 关了允许明文；Electron 开 nodeIntegration + 远程内容 = 本机命令执行。', level: 'l8', aliases: ['iOS 客户端', 'Electron 安全', 'URL Scheme 劫持'], anchor: '/reference/glossary#ios-desktop-client', detail: '关 nodeIntegration+contextIsolation+ATS+scheme 校验+更新验签。', related: ['webview-flaw', 'tls-misconfig'] },
+
+  // ── 云、容器与虚拟化（批次 16，7 条）──
+  { id: 'object-storage-misconfig', term: '对象存储配置错误', plain: '桶配成公开可读就是数据泄露、公开可写就是挂马；一条桶策略写错，匿名就能进。', level: 'l8', aliases: ['公开桶', '桶策略错误', 'S3 公开读'], anchor: '/reference/glossary#object-storage-misconfig', detail: '默认私有+策略最小化+阻止公共访问+预签名短时效。', related: ['service-exposure', 'iam-overprivilege'] },
+  { id: 'iam-overprivilege', term: 'IAM 过度授权', plain: 'Action:"*" 或 PassRole 组合能把「启动一台机器」变成「变成任何角色」——云权限可传递。', level: 'l8', aliases: ['权限过宽', '角色链提权'], anchor: '/reference/glossary#iam-overprivilege', detail: '最小权限+权限边界+角色替代长期密钥+SCP 审批。', related: ['object-storage-misconfig', 'imds-abuse'] },
+  { id: 'imds-abuse', term: '元数据服务利用', plain: 'SSRF 打到元数据地址就拿到实例角色临时凭证——云上最经典的攻击链。', level: 'l8', aliases: ['IMDS', '实例角色凭证'], anchor: '/reference/glossary#imds-abuse', detail: '与 6.1 分工：SSRF 是入口，本条是后果。IMDSv2 需 token，v1 不需。', related: ['ssrf', 'iam-overprivilege'] },
+  { id: 'k8s-misconfig', term: 'Kubernetes 安全缺陷', plain: '匿名 API、kubelet 裸奔、RBAC 给成 cluster-admin、Secret 明文、Pod 挂宿主——集群变跳板。', level: 'l8', aliases: ['K8s 配置缺陷', 'RBAC 过宽'], anchor: '/reference/glossary#k8s-misconfig', detail: '关匿名+RBAC 最小化+PSP restricted+NetworkPolicy+Secret 加密。', related: ['container-escape', 'service-exposure'] },
+  { id: 'container-escape', term: '容器逃逸', plain: '容器共享内核，特权容器/挂 docker.sock/可写 release_agent 时隔离只剩一层纸。', level: 'l8', aliases: ['特权容器', 'docker.sock 挂载'], anchor: '/reference/glossary#container-escape', detail: '与 6.4 分工：6.4 应用沙箱，本条容器与内核层。非特权+drop capability+seccomp。', related: ['sandbox-escape', 'k8s-misconfig'] },
+  { id: 'image-registry', term: '镜像与制品仓库', plain: '镜像层里残留密钥/源码、基础镜像带 CVE、仓库可匿名 push、镜像未签名。', level: 'l8', aliases: ['镜像安全', '匿名 push'], anchor: '/reference/glossary#image-registry', detail: '与 9 章分工：9 章依赖解析，本条镜像卫生。多阶段+扫描+签名+强认证。', related: ['vulnerable-component', 'container-escape'] },
+  { id: 'serverless-risk', term: 'Serverless 与 CI/CD 风险', plain: '环境变量存密钥还打日志、事件参数拼命令、PR 构建拿密钥、缓存可投毒。', level: 'l8', aliases: ['函数安全', '事件注入', 'CI 变量泄露'], anchor: '/reference/glossary#serverless-risk', detail: '与 9.4 分工：9.4 通用构建链，本条函数与 PR 形态。托管密钥+最小角色+输入校验+CI 分级。', related: ['build-chain', 'iam-overprivilege'] },
+
+  // ── API 与微服务（批次 17，5 条）──
+  { id: 'graphql-flaw', term: 'GraphQL 缺陷', plain: '内省交出全部类型、字段级授权漏一个就能读 passwordHash、深度与别名还能绕限流。', level: 'l8', aliases: ['GraphQL 内省', '字段级授权缺失'], anchor: '/reference/glossary#graphql-flaw', detail: '关内省+字段级授权+限深度复杂度别名+持久化查询。', related: ['idor', 'mass-assignment'] },
+  { id: 'websocket-flaw', term: 'WebSocket 缺陷', plain: '握手不校验 Origin 则任意站点可连（CSRF 版），每条消息若不再鉴权就是一次握手永久通行。', level: 'l8', aliases: ['Origin 不校验', '长连接安全'], anchor: '/reference/glossary#websocket-flaw', detail: '与 2.2 CSRF 分工：同思路换长连接。Origin+token+每条消息鉴权+wss。', related: ['cors-misconfig', 'sql-injection'] },
+  { id: 'grpc-exposure', term: 'gRPC 与内部接口暴露', plain: '内部服务默认「内网可信」——反射列出全部方法、出网即零认证、服务间不验身份。', level: 'l8', aliases: ['gRPC 反射', '内部接口暴露', '服务间无认证'], anchor: '/reference/glossary#grpc-exposure', detail: '与 4.x 分工：用户接口 vs 服务间默认信任。关反射+mTLS+不出网。', related: ['service-exposure', 'vertical-escalation'] },
+  { id: 'rate-limit-missing', term: '速率限制缺失', plain: '短信/登录/查询/导出不限流——合法请求「做得太多」也能拖垮与泄露。', level: 'l8', aliases: ['接口限流缺失', '短信轰炸', '批量拖数据'], anchor: '/reference/glossary#rate-limit-missing', detail: '与 7.6 分工：业务限购 vs 接口频控。按用户+IP+设备+接口多维。', related: ['rate-limiting', 'brute-force'] },
+  { id: 'shadow-api', term: '影子 API', plain: '/api/v1/ 还在跑、测试环境连生产、废弃接口没下线——新版本补了鉴权，旧版本没补。', level: 'l8', aliases: ['旧版本 API', '废弃接口', 'API 版本管理'], anchor: '/reference/glossary#shadow-api', detail: '资产清单+版本生命周期+下线旧版本+网关统一策略。', related: ['vertical-escalation', 'service-exposure'] },
+
+  // ── AI 与 LLM 应用（批次 18，6 条）──
+  { id: 'prompt-injection', term: '提示注入', plain: '自然语言里指令与数据同通道、没有语法边界——把指令塞进输入或模型读的内容里就能覆盖系统提示。', level: 'l8', aliases: ['Prompt Injection', '间接提示注入', '系统提示覆盖'], anchor: '/reference/glossary#prompt-injection', detail: '与 SQL 注入分工：无参数化可根治，只能靠权限+确认+分隔+审计兜底。', related: ['sql-injection', 'agent-tool-abuse'] },
+  { id: 'agent-tool-abuse', term: '工具调用越权', plain: 'Agent 的工具用「服务身份」调后端，注入成功后模型用它自己的高权限办事——越权主体是 Agent。', level: 'l8', aliases: ['Agent 风险', '服务身份越权', '工具投毒面'], anchor: '/reference/glossary#agent-tool-abuse', detail: '工具最小权限+按用户身份授权+高危人工确认+全量审计。', related: ['prompt-injection', 'llm-data-leak'] },
+  { id: 'llm-data-leak', term: 'LLM 敏感数据泄露', plain: '系统提示含密钥、RAG 不按用户过滤、训练数据有隐私——模型会通过对话说出来。', level: 'l8', aliases: ['RAG 越权检索', '系统提示泄露'], anchor: '/reference/glossary#llm-data-leak', detail: '检索前过滤（不是检索后）+租户隔离+脱敏入库+日志脱敏。', related: ['prompt-injection', 'info-leak'] },
+  { id: 'unsafe-output', term: '不安全的输出处理', plain: '模型输出等同不可信输入——直渲成 HTML 是 XSS、生成代码直跑是 RCE、拼进 SQL 是注入。', level: 'l8', aliases: ['模型输出不可信', '输出 XSS'], anchor: '/reference/glossary#unsafe-output', detail: '输出编码+沙箱+schema 校验+链接白名单；输出侧再走一遍输入侧防护。', related: ['xss', 'sql-injection'] },
+  { id: 'llm-resource-abuse', term: '资源滥用与模型 DoS', plain: '超长上下文耗尽配额、Agent 无限循环烧 token、批量注册刷额度——让别人的账单替你付。', level: 'l8', aliases: ['模型 DoS', 'token 耗尽'], anchor: '/reference/glossary#llm-resource-abuse', detail: '长度限制+token 预算+最大步数+频率限制+成本熔断。', related: ['dos', 'rate-limit-missing'] },
+  { id: 'model-supply-chain', term: '模型与供应链风险', plain: 'pickle 模型加载即反序列化 RCE、插件描述被篡改、微调数据被污染。', level: 'l8', aliases: ['模型文件投毒', '插件投毒', '训练数据污染'], anchor: '/reference/glossary#model-supply-chain', detail: 'safetensors+哈希校验+插件签名+数据审计。', related: ['deserialization', 'dependency-confusion'] },
 ];
 
 /** id → 词条 的 O(1) 查表（术语浮层与核心概念页共用）。 */
