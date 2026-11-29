@@ -1,12 +1,18 @@
 """等长原地补丁 — 只改 `call rel32` 的 4 字节位移.
 
-算法来源:
-- PRD (arXiv:2202.12336)        — 补丁即程序修复, 用最少字节改动消除缺陷
-- Match&Mend (arXiv:2510.14384) — 复用已存在的 PLT stub 作为替换目标,
-                                  不插入新代码, 不需要 code cave
-- SCRIBE (arXiv:2605.02121)     — binary-aware 不变量: 指令长度不变、
-                                  rel32 落在 ±2GB、目标必须落在 PLT 段
-- Patch Validation (2026)       — 补丁后重跑分析做差分验证 (verify 子命令)
+思路来源 (论文提供问题定义与设计取舍, 实现为自研):
+- PRD (arXiv:2202.12336)        — 「补丁即程序修复, 用最少字节改动消除缺陷」的取舍
+- Match&Mend (arXiv:2510.14384) — 最小侵入的补丁目标. 注意: 该文用「微创局部重组」,
+                                  会把补丁指令搬进目标二进制并重算重定位, 体积会增大;
+                                  本项目**不**做插入, 只在原指令上等长改写
+- SCRIBE (arXiv:2605.02121)     — 「写回时保持底层布局属性」的意识. 该文的 binary-aware
+                                  针对栈布局与变量排布; 本项目把同类意识落成下面四条
+                                  自研不变量, 并非该文原机制
+- Patch Validation (arXiv:2603.06858) — 补丁后必须重跑分析做差分验证 (verify 子命令)
+
+四条不变量 (本项目自研工程约束, 不是上述论文的机制):
+  1. 文件大小不变    2. 段/节偏移不变
+  3. rel32 落在 ±2GB  4. 指令总长恒定 5 字节
 
 一条 call 指令是 `E8 <rel32>` (共 5 字节), 其中只有后 4 字节需要改.
 因此补丁严格保持文件大小、段偏移、指令边界不变.
@@ -101,7 +107,7 @@ def apply_call_rewrites(
         old_rel32 = struct.unpack_from("<i", data, off + 1)[0]
         old_target = addr + 5 + old_rel32
         new_rel32 = new_target - (addr + 5)
-        # SCRIBE 不变量 3: rel32 必须能装进有符号 32 位 (±2GB 寻址)
+        # 不变量 3: rel32 必须能装进有符号 32 位 (±2GB 寻址)
         if not -(2 ** 31) <= new_rel32 <= 2 ** 31 - 1:
             raise PatchInvariantError(
                 f"{hex(addr)} 的新位移 {new_rel32} 超出 rel32 表示范围"
@@ -109,7 +115,7 @@ def apply_call_rewrites(
 
         old_bytes = bytes(data[off:off + 5])
         new_bytes = bytes([0xE8]) + struct.pack("<i", new_rel32)
-        # SCRIBE 不变量 4: 指令总长恒定 5 字节, 只有操作数在变
+        # 不变量 4: 指令总长恒定 5 字节, 只有操作数在变
         if len(new_bytes) != len(old_bytes):
             raise PatchInvariantError("补丁改变了指令长度")
 

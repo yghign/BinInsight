@@ -7,10 +7,12 @@
 1. 符号化文本里本来就带 "@plt" 的名字 (手工汇编 / 某些工具输出)
 2. 真实 ELF: capstone 只给 `call 0x...`, 需要用 PltMap 把地址查回函数名
 
-栈风险启发式来源:
-- "Stack Buffer Overflow Detection" (2026) — 由 `sub rsp,N` / `lea rdi,[rbp-X]`
-  估算当前函数的帧大小和缓冲区容量
-- BASICS (Computers & Security 2027) — 把容量与危险拷贝函数关联分级
+栈风险启发式 (自研实现, 论文只提供问题定义与分级思路):
+- Stack BO LLM (JCVI 2026, 22:81) — CWE-121 的问题定义与静态预筛信号.
+  该文用 Ghidra 栈区域恢复 + LLM 判定; 本项目不依赖 Ghidra, 改用函数序言
+  (`sub rsp,N` / `lea rdi,[rbp-X]`) 直接估算帧大小与缓冲区容量
+- BASICS (Computers & Security 2027) — 「把缓冲区容量与危险拷贝函数关联分级」的思路;
+  该文的 MemStaCe 内存状态空间与模型检验未采用
 """
 from __future__ import annotations
 import re
