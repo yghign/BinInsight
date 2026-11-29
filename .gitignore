@@ -15,4 +15,6 @@ build/
 *.elf
 .idea/
 .vscode/
-*.iml.next.prev-*/
+*.iml
+.next.prev-*/
+*.tsbuildinfo
