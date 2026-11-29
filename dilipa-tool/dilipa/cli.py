@@ -1,9 +1,11 @@
-"""Dilipa CLI — 三种子命令: analyze / lift / patch.
+"""Dilipa CLI — 五个子命令: analyze / lift / patch / verify / space.
 
 用法:
   dilipa analyze target.elf                   # 扫描危险调用
   dilipa lift    target.elf --func main       # 反汇编指定函数, 生成 JSON
   dilipa patch   target.elf --replace strcpy:strncpy --out patched.elf
+  dilipa verify  target.elf patched.elf        # 差分验证补丁
+  dilipa space   target.elf                    # 列出可注入代码的已加载空隙
 
 Windows 下如果直接执行 dilipa 找不到命令:
   python -m dilipa analyze target.elf         # 用 python -m 代替
@@ -11,6 +13,7 @@ Windows 下如果直接执行 dilipa 找不到命令:
 from __future__ import annotations
 import json
 import os
+import struct
 import sys
 from pathlib import Path
 
@@ -18,8 +21,19 @@ import click
 
 from . import __version__
 from .elf_parser import parse_elf, ElfInfo
-from .disassembler import disassemble, call_sites_to_dicts
+from .disassembler import disassemble, call_sites_to_dicts, UnsupportedArchError
 from .danger_funcs import DANGER_NAMES, safe_replace, cwe_of
+from .pltmap import build_plt_map
+from .patcher import apply_call_rewrites, locate_call, byte_diff_ranges, PatchInvariantError
+from .patch_backend import (
+    PatchBackend,
+    PatchBackendError,
+    InsufficientSpaceError,
+    Perm,
+)
+
+# x86-64 的 `jmp qword ptr [rip+disp32]` 共 6 字节, 与 PLT stub 同形
+JMP_RIP_SIZE = 6
 
 
 # ── Windows 编码修复 ────────────────────────────────────────────
@@ -93,24 +107,44 @@ def analyze(elf: str, output: str) -> None:
         click.echo("[!] 未找到 .text 段, 无法反汇编", err=True)
         sys.exit(1)
 
+    pltmap = build_plt_map(elf)
     code = _read_text_section(elf, info)
-    result = disassemble(code, info.text_vaddr or 0, info.arch, info.bits)
+    try:
+        result = disassemble(code, info.text_vaddr or 0, info.arch, info.bits, pltmap=pltmap, endian=info.endian)
+    except UnsupportedArchError as e:
+        click.echo(f"[!] {e}", err=True)
+        sys.exit(1)
 
     report = _header(info)
     report["cmd"] = "analyze"
+    report["plt"] = {
+        "resolved": len(pltmap.name_to_stub),
+        "names": pltmap.available_names(),
+        "static_func_symbols": len(pltmap.sym_to_name),
+        "got_slots": len(pltmap.name_to_got),
+        "resolver": pltmap.source,
+    }
     report["calls"] = call_sites_to_dicts(result.call_sites)
     report["dangerous"] = [c for c in report["calls"] if c["is_dangerous"]]
+    report["stack_risks"] = [c for c in report["calls"] if c["risk_level"] != "none"]
     report["instruction_count"] = len(result.instructions)
 
     with open(output, "w", encoding="utf-8") as f:
         json.dump(report, f, indent=2, ensure_ascii=False)
 
     click.echo(f"[✓] 分析完成: {output}")
+    click.echo(f"    PLT 解析: {len(pltmap.name_to_stub)} 个符号"
+               f" (resolver: {pltmap.source}, GOT 槽 {len(pltmap.name_to_got)} 个)")
     click.echo(f"    指令总数: {len(result.instructions)}")
     click.echo(f"    call 总数: {len(result.call_sites)}")
     click.echo(f"    危险调用: {len(report['dangerous'])}")
+    click.echo(f"    栈风险:   {len(report['stack_risks'])}")
     for d in report["dangerous"]:
-        click.echo(f"      - {d['target_func']} @ {d['address']} ({d['cwe']})  → {d['safe_alt']}")
+        cap = f", 栈容量={d['stack_capacity']}" if d["stack_capacity"] else ""
+        click.echo(
+            f"      - {d['target_func']} @ {d['address']} ({d['cwe']})"
+            f" 风险={d['risk_level']}{cap}  → {d['safe_alt']}"
+        )
 
 
 # ── lift ─────────────────────────────────────────────────────
@@ -136,11 +170,17 @@ def lift(elf: str, output: str, func: str | None) -> None:
         sys.exit(1)
 
     code = _read_text_section(elf, info)
-    result = disassemble(code, info.text_vaddr or 0, info.arch, info.bits)
+    pltmap = build_plt_map(elf)
+    try:
+        result = disassemble(code, info.text_vaddr or 0, info.arch, info.bits, pltmap=pltmap, endian=info.endian)
+    except UnsupportedArchError as e:
+        click.echo(f"[!] {e}", err=True)
+        sys.exit(1)
 
     ast_diff = _header(info)
     ast_diff["cmd"] = "lift"
     ast_diff["source"] = "dilipa lift"
+    ast_diff["plt"] = {"resolved": len(pltmap.name_to_stub), "names": pltmap.available_names()}
     ast_diff["instructions"] = result.instructions
 
     # 伪 C: 这里简化 — 我们根据 call 生成伪 C 片段, 用于网页工作台展示
@@ -173,7 +213,7 @@ def lift(elf: str, output: str, func: str | None) -> None:
 
 # ── patch ─────────────────────────────────────────────────────
 
-@main.command(help="替换指定 call 的目标函数, 输出 patched binary + ast-diff.json")
+@main.command(help="等长改写 call rel32, 输出 patched 二进制 + patched.json")
 @click.argument("elf", type=click.Path(exists=True))
 @click.option(
     "--replace", "-r",
@@ -192,18 +232,44 @@ def lift(elf: str, output: str, func: str | None) -> None:
     is_flag=True,
     help="只预览不写盘",
 )
-def patch(elf: str, replace: tuple[tuple[str, ...], ...], out: str, dry_run: bool) -> None:
-    """目前为预览模式 — 显示要替换什么, 不直接改二进制.
+@click.option(
+    "--detour",
+    is_flag=True,
+    help="替代函数无现成 PLT stub 时, 在已加载空隙注入 jmp [rip+GOT] 跳板",
+)
+def patch(
+    elf: str,
+    replace: tuple[tuple[str, ...], ...],
+    out: str,
+    dry_run: bool,
+    detour: bool,
+) -> None:
+    """把 call 的 rel32 重定向到安全函数的 PLT stub.
 
-    真实二进制重写需要 keystone + 空间分析, 这里只输出 JSON 供网页展示.
+    等长原地改写: 只改 4 字节操作数, 文件大小 / 段布局 / 指令边界全部不变.
+    算法对应 PRD / Match&Mend / SCRIBE 的 "复用已有 PLT stub, 不注入新代码".
+
+    --detour: 目标函数没有 PLT stub (如 -fno-plt 编译)、但 GOT 里有槽位时,
+    在已加载可执行空隙里写一条 `jmp qword ptr [rip+disp32]` 跳板再把 call
+    指过去. 跳板只读 GOT, 不复制被调函数代码, 文件总大小仍不变.
+    空间分配算法移植自 Patcherex (BSD-2), 见 patch_backend.py.
     """
     if not replace:
         click.echo("[!] 至少指定一个 --replace old:new", err=True)
         sys.exit(1)
 
     info = parse_elf(elf)
+    if info.text_offset is None:
+        click.echo("[!] 未找到 .text 段", err=True)
+        sys.exit(1)
+
+    pltmap = build_plt_map(elf)
     code = _read_text_section(elf, info)
-    result = disassemble(code, info.text_vaddr or 0, info.arch, info.bits)
+    try:
+        result = disassemble(code, info.text_vaddr or 0, info.arch, info.bits, pltmap=pltmap, endian=info.endian)
+    except UnsupportedArchError as e:
+        click.echo(f"[!] {e}", err=True)
+        sys.exit(1)
 
     repl_map: dict[str, str] = {}
     for pair in replace:
@@ -213,6 +279,30 @@ def patch(elf: str, replace: tuple[tuple[str, ...], ...], out: str, dry_run: boo
             old, new = s.split(":", 1)
             repl_map[old.strip()] = new.strip()
 
+    # 替代函数必须本来就被程序导入(动态)或定义(静态), 否则没有可指向的地址.
+    # --detour 时放宽: 只要 GOT 里有槽位, 就能造一条 jmp [rip+got] 跳板跳过去.
+    missing = [new for new in repl_map.values() if pltmap.lookup_target(new) is None]
+    if missing and not detour:
+        click.echo(f"[!] 替代函数没有可指向的地址: {', '.join(missing)}", err=True)
+        candidates = sorted(set(pltmap.available_names()) | set(pltmap.sym_to_name.values()))
+        click.echo(f"    该程序可用符号: {', '.join(candidates) or '(无)'}", err=True)
+        click.echo("    等长补丁不能指向未导入/未定义的函数 (否则需要新增代码, 违反不变量).", err=True)
+        if any(pltmap.lookup_got(n) is not None for n in missing):
+            have_got = [n for n in missing if pltmap.lookup_got(n) is not None]
+            click.echo(
+                f"    其中 {', '.join(have_got)} 有 GOT 槽位, 加 --detour 可注入跳板再试.", err=True
+            )
+        sys.exit(1)
+    if missing:
+        no_got = [n for n in missing if pltmap.lookup_got(n) is None]
+        if no_got:
+            click.echo(
+                f"[!] --detour 也无法处理: {', '.join(no_got)} 既无 PLT stub 也无 GOT 槽位",
+                err=True,
+            )
+            click.echo("    跳板形态是 jmp qword ptr [rip+disp32], 必须存在可读的 GOT 槽.", err=True)
+            sys.exit(1)
+
     changes: list[dict] = []
     for cs in result.call_sites:
         if cs.target_func in repl_map:
@@ -220,36 +310,337 @@ def patch(elf: str, replace: tuple[tuple[str, ...], ...], out: str, dry_run: boo
             changes.append({
                 "type": "replace_call",
                 "addr": hex(cs.address),
+                "addr_int": cs.address,
                 "old": cs.target_plt,
                 "old_func": cs.target_func,
+                "old_target": cs.target_addr,
                 "new_func": new_func,
+                "new_target": pltmap.lookup_target(new_func),
                 "cwe": cs.cwe,
-                "note": "真实重写需要 code cave, 此处仅生成 JSON 预览",
             })
 
     if not changes:
         click.echo("[i] 没有找到可替换的 call 指令")
         return
 
-    click.echo(f"[*] 将要替换 {len(changes)} 处 call:")
+    # ── --detour: 为没有 PLT stub 的目标注入跳板, 再把 call 指过去 ──
+    base_bytes = Path(elf).read_bytes()
+    detour_blocks: dict[str, dict] = {}
+    if missing:
+        try:
+            backend = PatchBackend(elf)
+        except PatchBackendError as e:
+            click.echo(f"[!] detour 初始化失败: {e}", err=True)
+            sys.exit(1)
+
+        for name in missing:
+            got_addr = pltmap.lookup_got(name)
+            if got_addr is None:
+                continue  # 上面已挡过, 这里只做类型收窄
+            try:
+                space = backend.alloc_code(JMP_RIP_SIZE, align=16)
+            except InsufficientSpaceError as e:
+                click.echo(f"[!] 注入 {name} 的跳板失败: {e}", err=True)
+                click.echo("    该文件没有足够的已加载可执行空隙, --detour 不扩段.", err=True)
+                sys.exit(1)
+
+            stub_vaddr = int(space.mem_start or 0)
+            disp = got_addr - (stub_vaddr + JMP_RIP_SIZE)
+            if not -(2 ** 31) <= disp <= 2 ** 31 - 1:
+                click.echo(
+                    f"[!] {name}: GOT 槽 {hex(got_addr)} 距跳板 {hex(stub_vaddr)} "
+                    "超出 rel32 的 ±2GB 寻址范围",
+                    err=True,
+                )
+                sys.exit(1)
+
+            stub_code = b"\xff\x25" + struct.pack("<i", disp)
+            backend.patch_bin(stub_vaddr, stub_code)
+            detour_blocks[name] = {
+                "func": name,
+                "vaddr": stub_vaddr,
+                "file_offset": int(space.file_start or 0),
+                "bytes": stub_code.hex(),
+                "got": got_addr,
+            }
+            click.echo(
+                f"[*] 注入跳板: {name} @ {hex(stub_vaddr)}"
+                f" → jmp qword ptr [{hex(got_addr)}]  ({JMP_RIP_SIZE} 字节, 落在已加载 RE 空隙)"
+            )
+
+        base_bytes = backend.ncontent
+        for c in changes:
+            if c["new_target"] is None and c["new_func"] in detour_blocks:
+                c["new_target"] = detour_blocks[c["new_func"]]["vaddr"]
+
+    click.echo(f"[*] 将要替换 {len(changes)} 处 call (等长改写 4 字节 rel32):")
     for c in changes:
-        click.echo(f"    {c['addr']}: {c['old_func']} → {c['new_func']}  ({c['cwe']})")
+        target_txt = hex(c["new_target"]) if c["new_target"] is not None else "未解析"
+        click.echo(
+            f"    {c['addr']}: {c['old_func']} → {c['new_func']}"
+            f"  (目标 {target_txt}, {c['cwe'] or 'safety'})"
+        )
 
     if dry_run:
         click.echo("[dry-run] 不写盘, 结束")
         return
 
-    out_json = Path(out).with_suffix(".json")
+    try:
+        patched, applied = apply_call_rewrites(
+            base_bytes,
+            info,
+            changes,
+            pltmap,
+            extra_targets=[b["vaddr"] for b in detour_blocks.values()],
+        )
+    except PatchInvariantError as e:
+        click.echo(f"[!] 补丁中止, 未写盘: {e}", err=True)
+        sys.exit(1)
+
+    out_path = Path(out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(patched)
+
+    out_json = out_path.with_suffix(".json")
     report = _header(info)
     report["cmd"] = "patch"
-    report["output"] = out
+    report["output"] = str(out_path)
+    report["strategy"] = (
+        "detour_inject_jmp_stub" if detour_blocks else "equal_length_call_rel32_rewrite"
+    )
     report["changes"] = changes
-    report["note"] = "patch_preview: Dilipa 当前版本只输出变更预览, 不直接写二进制"
+    if detour_blocks:
+        report["detours"] = list(detour_blocks.values())
+    report["applied"] = [
+        {
+            "addr": hex(a.addr),
+            "file_offset": hex(a.file_offset),
+            "old_bytes": a.old_bytes.hex(),
+            "new_bytes": a.new_bytes.hex(),
+            "old_rel32": a.old_rel32,
+            "new_rel32": a.new_rel32,
+            "old_target": hex(a.old_target),
+            "new_target": hex(a.new_target),
+        }
+        for a in applied
+    ]
 
     with open(out_json, "w", encoding="utf-8") as f:
         json.dump(report, f, indent=2, ensure_ascii=False)
 
-    click.echo(f"[✓] 预览 JSON: {out_json}")
+    click.echo(f"[✓] 已写出补丁二进制: {out_path}")
+    click.echo(f"[✓] 变更记录 JSON: {out_json}")
+    click.echo("    下一步: dilipa verify 原文件 补丁文件  (差分验证)")
+
+
+# ── space ─────────────────────────────────────────────────────
+
+@main.command(help="列出可注入代码的已加载空隙 (算法移植自 Patcherex find_space, BSD-2)")
+@click.argument("elf", type=click.Path(exists=True))
+@click.option(
+    "--output", "-o",
+    type=click.Path(),
+    default=None,
+    help="可选: 把空隙清单写成 JSON",
+)
+def space(elf: str, output: str | None) -> None:
+    """枚举 section/segment 间隙, 标出哪些位于已加载段内、能否放可执行代码.
+
+    这是 detour 类补丁的前置步骤: 先知道哪里有空间, 才能决定能否注入跳板.
+    空间不足时本工具不会扩展段 (那会破坏等长补丁不变量).
+    """
+    try:
+        backend = PatchBackend(elf)
+    except PatchBackendError as e:
+        click.echo(f"[!] {e}", err=True)
+        sys.exit(1)
+
+    loaded = backend.loaded_spaces()
+    re_spaces = backend.loaded_spaces(Perm.RE)
+    total_re = sum(s.file_size or 0 for s in re_spaces)
+
+    click.echo(f"[*] {Path(elf).name}: 已加载空隙 {len(loaded)} 处, 其中可执行(RE) {len(re_spaces)} 处")
+    if not loaded:
+        click.echo("    没有发现 section 间的已加载空隙 (各节紧密排列)")
+    for s in loaded[:20]:
+        click.echo(
+            f"    {s.perm.name:<4} vaddr={hex(s.mem_start or 0)} "
+            f"file={hex(s.file_start or 0)} size={s.file_size} 字节"
+        )
+    if len(loaded) > 20:
+        click.echo(f"    ... 其余 {len(loaded) - 20} 处省略")
+    click.echo(f"[*] 可注入代码总量: {total_re} 字节"
+               + (f", 最大单段 {re_spaces[0].file_size} 字节" if re_spaces else ""))
+
+    if output:
+        report = _header(parse_elf(elf))
+        report["cmd"] = "space"
+        report["loaded_spaces"] = [s.as_dict() for s in loaded]
+        report["injectable_bytes"] = total_re
+        with open(output, "w", encoding="utf-8") as f:
+            json.dump(report, f, indent=2, ensure_ascii=False)
+        click.echo(f"[✓] 空隙清单: {output}")
+
+
+# ── verify ───────────────────────────────────────────────────
+
+@main.command(help="差分验证补丁: 指令数不变 / 字节差异只出现在 call 操作数 / 危险调用按改写数下降")
+@click.argument("original", type=click.Path(exists=True))
+@click.argument("patched", type=click.Path(exists=True))
+@click.option(
+    "--output", "-o",
+    type=click.Path(),
+    default="verify-report.json",
+    help="JSON 输出路径 (默认 verify-report.json)",
+)
+def verify(original: str, patched: str, output: str) -> None:
+    """Patch Validation (2026) 风格的后置检查.
+
+    对应论文的主张: 补丁是否成立不能靠"看起来对", 必须重新分析补丁后的二进制.
+    """
+    info_o = parse_elf(original)
+    info_p = parse_elf(patched)
+    pm_o = build_plt_map(original)
+    pm_p = build_plt_map(patched)
+
+    # --detour 注入的跳板既不在 PLT 也不在符号表里. 若不登记, 补丁后的
+    # `call <跳板地址>` 会被当成未知目标, 差分验证就会误判成"没改过".
+    # 跳板清单从 patch 子命令写出的同名 JSON 里读 (与 patched.elf 同目录).
+    detours: list[dict] = []
+    detour_json = Path(patched).with_suffix(".json")
+    if detour_json.exists():
+        try:
+            payload = json.loads(detour_json.read_text(encoding="utf-8"))
+            detours = list(payload.get("detours") or [])
+        except (OSError, ValueError):
+            detours = []
+    for blk in detours:
+        try:
+            vaddr = int(blk["vaddr"])
+            func = str(blk["func"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        pm_p.stub_to_name[vaddr] = func
+        pm_p.name_to_stub.setdefault(func, vaddr)
+
+    code_o = _read_text_section(original, info_o)
+    code_p = _read_text_section(patched, info_p)
+    try:
+        res_o = disassemble(code_o, info_o.text_vaddr or 0, info_o.arch, info_o.bits, pltmap=pm_o, endian=info_o.endian)
+        res_p = disassemble(code_p, info_p.text_vaddr or 0, info_p.arch, info_p.bits, pltmap=pm_p, endian=info_p.endian)
+    except UnsupportedArchError as e:
+        click.echo(f"[!] {e}", err=True)
+        sys.exit(1)
+
+    checks: list[dict] = []
+
+    def add(name: str, passed: bool, detail: str) -> None:
+        checks.append({"check": name, "passed": passed, "detail": detail})
+
+    # 1) 文件大小不变
+    size_o = Path(original).stat().st_size
+    size_p = Path(patched).stat().st_size
+    add("file_size_unchanged", size_o == size_p, f"{size_o} → {size_p}")
+
+    # 2) 指令数与指令边界不变
+    add(
+        "instruction_count_unchanged",
+        len(res_o.instructions) == len(res_p.instructions),
+        f"{len(res_o.instructions)} → {len(res_p.instructions)}",
+    )
+    sizes_o = [i["size"] for i in res_o.instructions]
+    sizes_p = [i["size"] for i in res_p.instructions]
+    add("instruction_lengths_unchanged", sizes_o == sizes_p, "逐条 size 比对")
+
+    # 3) 字节差异只能出现在 call 的 4 字节操作数里
+    data_o = Path(original).read_bytes()
+    data_p = Path(patched).read_bytes()
+    diff = byte_diff_ranges(data_o, data_p)
+
+    calls_o = {cs.address: cs for cs in res_o.call_sites}
+    changed_calls = []
+    for addr, cs in calls_o.items():
+        other = next((x for x in res_p.call_sites if x.address == addr), None)
+        if other is None:
+            continue
+        if cs.target_func != other.target_func:
+            changed_calls.append((addr, cs, other))
+
+    allowed_offsets: set[int] = set()
+    if info_o.text_offset is not None and info_o.text_vaddr is not None:
+        for addr, _, _ in changed_calls:
+            off = info_o.text_offset + (addr - info_o.text_vaddr)
+            allowed_offsets.update(range(off + 1, off + 5))
+    # 注入的跳板本身是新增字节, 其占用区间也是允许的差异区
+    for blk in detours:
+        try:
+            off = int(blk["file_offset"])
+            size = len(bytes.fromhex(str(blk["bytes"])))
+        except (KeyError, TypeError, ValueError):
+            continue
+        allowed_offsets.update(range(off, off + size))
+
+    outside = [r for r in diff if any(i not in allowed_offsets for i in range(*r))]
+    add(
+        "diff_limited_to_call_operand",
+        not outside,
+        f"差异区间 {len(diff)} 个, 越界 {len(outside)} 个",
+    )
+
+    # 4) 危险调用: 被改写的必须变安全, 危险总数必须按改写数下降
+    danger_o = [c for c in res_o.call_sites if c.is_dangerous]
+    danger_p = [c for c in res_p.call_sites if c.is_dangerous]
+
+    still_dangerous = [n for _, _, n in changed_calls if n.target_func in DANGER_NAMES]
+    add(
+        "changed_calls_now_safe",
+        not still_dangerous,
+        f"{len(changed_calls)} 处改写, {len(still_dangerous)} 处仍危险",
+    )
+    add(
+        "dangerous_calls_reduced",
+        len(danger_p) == len(danger_o) - len(changed_calls),
+        f"{len(danger_o)} → {len(danger_p)}, 改写 {len(changed_calls)} 处",
+    )
+    if danger_o:
+        add(
+            "patch_changed_something",
+            bool(changed_calls),
+            "原文件存在危险调用, 补丁必须至少改写一处",
+        )
+
+    passed = all(c["passed"] for c in checks)
+    report = {
+        **_header(info_p),
+        "cmd": "verify",
+        "original": str(original),
+        "patched": str(patched),
+        "passed": passed,
+        "changed_calls": [
+            {
+                "addr": hex(a),
+                "old_func": o.target_func,
+                "new_func": n.target_func,
+            }
+            for a, o, n in changed_calls
+        ],
+        "byte_diff_ranges": [[hex(s), hex(e)] for s, e in diff],
+        "detours": detours,
+        "checks": checks,
+    }
+
+    with open(output, "w", encoding="utf-8") as f:
+        json.dump(report, f, indent=2, ensure_ascii=False)
+
+    click.echo(f"[{'✓' if passed else '✗'}] 验证结果: {'PASS' if passed else 'FAIL'}")
+    for c in checks:
+        mark = "✓" if c["passed"] else "✗"
+        click.echo(f"    [{mark}] {c['check']}: {c['detail']}")
+    click.echo(f"    变更 call: {len(changed_calls)} 处, 差异区间: {len(diff)} 个")
+    click.echo(f"[✓] 验证报告: {output}")
+
+    if not passed:
+        sys.exit(1)
 
 
 # ── 内部辅助 ──────────────────────────────────────────────────

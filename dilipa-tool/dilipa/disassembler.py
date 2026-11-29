@@ -1,11 +1,55 @@
-"""Capstone 反汇编 + call 指令检测."""
+"""Capstone 反汇编 + 调用指令检测 + 栈帧启发式.
+
+调用指令按架构识别: x86 `call` / ARM `bl,blx` / ARM64 `bl` / MIPS `jal` / RISC-V `jal`.
+间接调用 (call [rax] / blr x8 / jalr) 没有静态目标, 不计入调用点.
+
+调用目标解析的两条路径:
+1. 符号化文本里本来就带 "@plt" 的名字 (手工汇编 / 某些工具输出)
+2. 真实 ELF: capstone 只给 `call 0x...`, 需要用 PltMap 把地址查回函数名
+
+栈风险启发式来源:
+- "Stack Buffer Overflow Detection" (2026) — 由 `sub rsp,N` / `lea rdi,[rbp-X]`
+  估算当前函数的帧大小和缓冲区容量
+- BASICS (Computers & Security 2027) — 把容量与危险拷贝函数关联分级
+"""
 from __future__ import annotations
+import re
 from dataclasses import dataclass, field
 from typing import Iterable, Optional
 
-from capstone import Cs, CS_ARCH_X86, CS_MODE_64, CS_MODE_32
+import capstone as _cs
+from capstone import (
+    Cs, CS_ARCH_X86, CS_MODE_64, CS_MODE_32,
+    CS_ARCH_ARM, CS_ARCH_ARM64, CS_MODE_ARM,
+    CS_MODE_LITTLE_ENDIAN, CS_MODE_BIG_ENDIAN,
+    CS_ARCH_MIPS, CS_MODE_MIPS32, CS_MODE_MIPS64,
+)
 
 from .danger_funcs import DANGER_NAMES, safe_replace, cwe_of
+from .pltmap import PltMap
+
+
+class UnsupportedArchError(RuntimeError):
+    """capstone 不支持的架构 (如 Xtensa) — 必须显式报错, 不能按 x86 解码出乱码."""
+
+
+# 这些函数一旦在栈上被调用, 就存在栈缓冲区溢出风险
+STACK_UNSAFE = {"gets", "strcpy", "strcat", "sprintf", "vsprintf", "scanf"}
+
+# x86: sub rsp, 0x30
+_SP_ONLY_RE = re.compile(r"^(?:r|e)?sp,\s*(?:#)?0x([0-9a-fA-F]+)$")
+# RISC-V / ARM: addi sp, sp, -0x30 / sub sp, sp, #0x30
+_SP_SP_RE = re.compile(r"^(?:r|e)?sp,\s*(?:r|e)?sp,\s*(-?)\s*(?:#)?0x([0-9a-fA-F]+)$")
+# x86: lea rdi, [rbp - 0x40]
+_BUF_RBP_RE = re.compile(r"(?:rdi|edi),\s*\[(?:rbp|ebp) - 0x([0-9a-fA-F]+)\]$")
+# RISC-V / ARM: addi a0, sp, 0x10 / add x0, sp, #0x10 / mv a0, sp
+_BUF_SP_RE = re.compile(r"^(a0|x0|r0),\s*(?:r|e)?sp(?:,\s*(?:#)?0x([0-9a-fA-F]+))?$")
+
+# 直接调用助记符; 间接形式 (call [rax] / blr x8 / jalr) 由 _is_call 过滤
+# c.jal 是 RV32 压缩指令里的直接调用, capstone 会单独输出该助记符
+_CALL_MNEMONICS = {"call", "bl", "blx", "jal", "c.jal"}
+_IMM_RE = re.compile(r"(-?)\s*#?(0x[0-9a-fA-F]+)")
+_DEC_IMM_RE = re.compile(r"^(-?)(\d+)$")
 
 
 @dataclass
@@ -16,6 +60,10 @@ class CallSite:
     is_dangerous: bool
     safe_alt: Optional[str] = None
     cwe: Optional[str] = None
+    target_addr: Optional[int] = None   # call 的原始目标地址 (rel32 解算结果)
+    frame_size: Optional[int] = None    # 所在函数的栈帧大小
+    stack_capacity: Optional[int] = None  # 第一参数指向的栈缓冲区容量
+    risk_level: str = "none"            # none / medium / high
 
 
 @dataclass
@@ -26,14 +74,38 @@ class DisasmResult:
     call_sites: list[CallSite] = field(default_factory=list)
 
 
-def _make_cs(arch: str, bits: int) -> Cs:
-    if arch in ("x86-64", "X86-64", "x86_64"):
+def _make_cs(arch: str, bits: int = 64, endian: str = "little") -> Cs:
+    """按架构构造 Capstone 实例.
+
+    capstone 支持 x86 / ARM / ARM64 / MIPS / RISC-V; 不支持 Xtensa (ESP32).
+    不支持的架构必须显式报错, 否则会按 x86 解码出毫无意义的乱码.
+    """
+    a = arch.lower()
+    endian_mode = CS_MODE_BIG_ENDIAN if endian == "big" else CS_MODE_LITTLE_ENDIAN
+
+    if a in ("x86-64", "x86_64", "amd64"):
         md = Cs(CS_ARCH_X86, CS_MODE_64)
-    elif arch in ("i386", "x86", "386"):
+    elif a in ("i386", "x86", "386", "i686"):
         md = Cs(CS_ARCH_X86, CS_MODE_32)
+    elif a in ("arm64", "aarch64"):
+        md = Cs(CS_ARCH_ARM64, CS_MODE_ARM)
+    elif a == "arm":
+        md = Cs(CS_ARCH_ARM, CS_MODE_ARM | endian_mode)
+    elif a == "mips":
+        md = Cs(CS_ARCH_MIPS, (CS_MODE_MIPS64 if bits == 64 else CS_MODE_MIPS32) | endian_mode)
+    elif a in ("riscv", "risc-v", "riscv64", "riscv32"):
+        riscv_arch = getattr(_cs, "CS_ARCH_RISCV", None)
+        if riscv_arch is None:
+            raise UnsupportedArchError("当前 capstone 版本不含 RISC-V 支持")
+        riscv_mode = getattr(_cs, "CS_MODE_RISCV64" if bits == 64 else "CS_MODE_RISCV32")
+        # 必须开启 C 扩展, 否则压缩指令 (c.jal / c.mv 等) 全部漏解, 导致调用点大量丢失
+        riscv_mode |= getattr(_cs, "CS_MODE_RISCVC", 0)
+        md = Cs(riscv_arch, riscv_mode)
     else:
-        # 默认 x86-64, 其他架构需要 Capstone 额外支持
-        md = Cs(CS_ARCH_X86, CS_MODE_64)
+        raise UnsupportedArchError(
+            f"暂不支持 {arch} 架构的反汇编 (capstone 支持 x86/x64/ARM/ARM64/MIPS/RISC-V; "
+            f"Xtensa 请用 Ghidra 或 radare2)"
+        )
     md.detail = False
     return md
 
@@ -43,13 +115,19 @@ def disassemble(
     base: int,
     arch: str = "x86-64",
     bits: int = 64,
+    pltmap: Optional[PltMap] = None,
+    endian: str = "little",
 ) -> DisasmResult:
     """反汇编 code 字节流, 从 base 地址开始.
 
-    同时扫描所有 call 指令, 识别危险函数.
+    同时扫描所有 call 指令, 识别危险函数, 并用线性扫描的栈帧状态
+    估算每个调用点的缓冲区容量.
     """
-    md = _make_cs(arch, bits)
+    md = _make_cs(arch, bits, endian)
     result = DisasmResult(arch=arch, bits=bits)
+
+    frame_size: Optional[int] = None
+    buf_capacity: Optional[int] = None
 
     for insn in md.disasm(code, base):
         entry = {
@@ -61,43 +139,139 @@ def disassemble(
         }
         result.instructions.append(entry)
 
-        if insn.mnemonic == "call":
-            target = _parse_call_target(insn.op_str)
-            if target:
-                func_name = _strip_plt_suffix(target)
-                danger = func_name in DANGER_NAMES
-                result.call_sites.append(
-                    CallSite(
-                        address=insn.address,
-                        target_plt=target,
-                        target_func=func_name,
-                        is_dangerous=danger,
-                        safe_alt=safe_replace(func_name) if danger else None,
-                        cwe=cwe_of(func_name) if danger else None,
-                    )
-                )
+        mnemonic = insn.mnemonic
+        op_str = insn.op_str.strip()
+
+        # ── 栈帧状态跟踪 (函数内线性近似) ──────────────────────
+        if mnemonic == "push" and op_str == "rbp":
+            frame_size = 0
+            buf_capacity = None
+        elif mnemonic == "ret":
+            frame_size = None
+            buf_capacity = None
+        elif mnemonic in ("sub", "addi", "add", "mv"):
+            m = _SP_SP_RE.match(op_str)
+            if m and (mnemonic == "sub" or m.group(1) == "-"):
+                # sub sp, sp, #0x30 / addi sp, sp, -0x30
+                frame_size = int(m.group(2), 16)
+                buf_capacity = None
+            elif mnemonic == "sub" and (m2 := _SP_ONLY_RE.match(op_str)):
+                # sub rsp, 0x30
+                frame_size = int(m2.group(1), 16)
+                buf_capacity = None
+            elif mnemonic in ("addi", "add", "mv"):
+                m3 = _BUF_SP_RE.match(op_str)
+                if m3 and frame_size:
+                    # 缓冲区起始 = sp + off, 容量近似为帧内剩余空间
+                    off = int(m3.group(2), 16) if m3.group(2) else 0
+                    if 0 <= off < frame_size:
+                        buf_capacity = frame_size - off
+        elif mnemonic == "lea":
+            m = _BUF_RBP_RE.match(op_str)
+            if m:
+                buf_capacity = int(m.group(1), 16)
+
+        if not _is_call(mnemonic, op_str):
+            continue
+
+        target_addr, func_name, target_label = _parse_call(op_str, insn.address, arch, pltmap)
+        if func_name is None:
+            continue  # 间接调用 / 未解析目标, 不纳入危险调用列表
+
+        danger = func_name in DANGER_NAMES
+        risk = "none"
+        if danger and func_name in STACK_UNSAFE:
+            # 已知栈缓冲区容量 → 高危; 容量未知但确实是危险拷贝 → 中危
+            risk = "high" if buf_capacity else "medium"
+
+        result.call_sites.append(
+            CallSite(
+                address=insn.address,
+                target_plt=target_label,
+                target_func=func_name,
+                is_dangerous=danger,
+                safe_alt=safe_replace(func_name) if danger else None,
+                cwe=cwe_of(func_name) if danger else None,
+                target_addr=target_addr,
+                frame_size=frame_size,
+                stack_capacity=buf_capacity,
+                risk_level=risk,
+            )
+        )
 
     return result
 
 
-def _parse_call_target(op_str: str) -> Optional[str]:
-    """从 call 操作数字符串中提取函数名.
+def _is_call(mnemonic: str, op_str: str) -> bool:
+    """是否为带静态目标的直接调用.
 
-    call strcpy@plt
-    call printf@plt
-    call qword ptr [rax + 0x123]   <- 间接调用, 返回 None
+    各架构助记符不同: x86 call / ARM bl,blx / ARM64 bl / MIPS jal / RISC-V jal.
+    间接调用 (call [rax], blr x8, jalr) 与跳转 (j, b, jal zero) 一律排除.
     """
-    op_str = op_str.strip()
-    if "@plt" in op_str:
-        return op_str.strip()
-    # 直接 call 数字 (相对地址) — 可能是内部函数, 这里不解析
-    if op_str.isdigit():
-        return None
-    return None
+    if mnemonic.lower() not in _CALL_MNEMONICS:
+        return False
+    s = op_str.strip().lower()
+    if not s or "[" in s or "ptr" in s:
+        return False                      # 间接调用, 目标在寄存器/内存里
+    if s.startswith(("zero", "x0,", "xzr")):
+        return False                      # jal zero / bl xzr 是跳转, 不建立返回地址
+    if _IMM_RE.search(s):
+        return True
+    # c.jal 的偏移可能被打印成十进制, 如 "c.jal 2"
+    return mnemonic.lower() == "c.jal" and bool(_DEC_IMM_RE.match(s))
 
 
-def _strip_plt_suffix(s: str) -> str:
-    return s.replace("@plt", "").strip()
+def _parse_call(
+    op_str: str,
+    address: int,
+    arch: str,
+    pltmap: Optional[PltMap],
+) -> tuple[Optional[int], Optional[str], Optional[str]]:
+    """把调用操作数解成 (目标地址, 函数名, 展示标签).
+
+    支持各架构的立即数形态:
+      call 0x401030        ← x86-64 (绝对地址)
+      bl #0x1080           ← ARM / ARM64 (绝对地址)
+      jal 0x20             ← RISC-V / MIPS
+      call strcpy@plt      ← 符号化文本 (旧路径)
+
+    注意: capstone 的 RISC-V 后端输出的是相对偏移, 需加上当前指令地址;
+    ARM 与 MIPS 输出的是绝对地址.
+    """
+    s = op_str.strip()
+
+    if "@plt" in s:
+        name = s.replace("@plt", "").strip()
+        return None, name or None, s
+
+    m = _IMM_RE.search(s)
+    if m:
+        try:
+            val = int(m.group(2), 16)
+        except ValueError:
+            return None, None, None
+        if m.group(1) == "-":
+            val = -val
+    elif _is_riscv(arch) and (md := _DEC_IMM_RE.match(s)):
+        # c.jal 的偏移可能被打印成十进制
+        val = int(md.group(2))
+        if md.group(1) == "-":
+            val = -val
+    else:
+        return None, None, None
+
+    candidates = [address + val, val] if _is_riscv(arch) else [val]
+    if pltmap is not None:
+        for addr in candidates:
+            name = pltmap.resolve_address(addr)
+            if name:
+                label = f"{name}@plt" if pltmap.in_plt(addr) else name
+                return addr, name, label
+    return candidates[0], None, None
+
+
+def _is_riscv(arch: str) -> bool:
+    return arch.lower().replace("-", "").startswith("riscv")
 
 
 def call_sites_to_dicts(sites: Iterable[CallSite]) -> list[dict]:
@@ -106,9 +280,13 @@ def call_sites_to_dicts(sites: Iterable[CallSite]) -> list[dict]:
             "address": hex(s.address),
             "target_plt": s.target_plt,
             "target_func": s.target_func,
+            "target_addr": hex(s.target_addr) if s.target_addr is not None else None,
             "is_dangerous": s.is_dangerous,
             "safe_alt": s.safe_alt,
             "cwe": s.cwe,
+            "frame_size": s.frame_size,
+            "stack_capacity": s.stack_capacity,
+            "risk_level": s.risk_level,
         }
         for s in sites
     ]

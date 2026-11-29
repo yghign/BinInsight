@@ -1,204 +1,165 @@
-"""生成一个最小但结构正确的 x86-64 ELF, 供 Dilipa CLI 自测.
+"""生成一个可用于端到端测试的 x86-64 ELF64 fixture.
 
-替换 dilipa-tool/scripts/make_test_elf.py。
+与旧版本不同, 这个 fixture 带有真实的动态链接结构:
+  .text      — 含 call strcpy@plt / call scanf@plt / call strncpy@plt
+  .plt       — 3 个 `ff 25 disp32` stub
+  .got.plt   — 3 个对应 GOT 槽位
+  .dynsym    — strcpy / scanf / strncpy
+  .dynstr    — 符号名字符串表
+  .rela.plt  — GOT 地址 ↔ 符号索引
 
-与仓库原版的区别:
-  1. 真正写出 section headers (原版生成的样本没有 .text, dilipa analyze 直接报
-     "未找到 .text 段"), 这里 .text/.plt/.dynsym/.dynstr/.rela.plt 全部齐全;
-  2. 带上 .dynsym + .rela.plt, 使 call 目标地址能追溯到 strcpy/system 符号 ——
-     这是验证 "call 目标解析" 是否真正工作的前提;
-  3. 只用标准库, 不依赖 pyelftools / capstone, 系统 python 直接可跑。
-
-用法:
-    python make_test_elf.py                    # 输出到 ./samples/test-minimal.elf
-    python make_test_elf.py -o 自定义路径.elf
+这样 Dilipa 才能完整跑通:
+  analyze 用 relocation 解析出函数名 → patch 改写 call rel32 → verify 差分校验.
 """
-from __future__ import annotations
-
 import struct
-import sys
 from pathlib import Path
 
-# ── 假定布局 (ET_EXEC, 无 program header) ──────────────────────────
-TEXT_VADDR = 0x401000
-PLT_VADDR = 0x401020
-DYNSYM_VADDR = 0x402000
-DYNSTR_VADDR = 0x402100
-RELA_VADDR = 0x402200
-GOT_VADDR = 0x406000
+TEXT_VADDR = 0x1000
+PLT_VADDR = 0x1100
+GOT_VADDR = 0x1200
+TEXT_OFFSET = 0x40
 
-SHT_NULL = 0
-SHT_PROGBITS = 1
-SHT_STRTAB = 3
-SHT_RELA = 4
-SHT_DYNSYM = 11
-
-SHF_WRITE = 0x1
-SHF_ALLOC = 0x2
-SHF_EXECINSTR = 0x4
-
-STB_GLOBAL = 1
-STT_FUNC = 2
-R_X86_64_JUMP_SLOT = 7
+# .text 中的 call 位置 (文件内相对偏移 / 虚拟地址 = TEXT_VADDR + off)
+CALL_OFFSETS = (0x0C, 0x15, 0x1E)
+IMPORT_NAMES = ("strcpy", "scanf", "strncpy")
 
 
-def _align(n: int, a: int = 8) -> int:
-    return (n + a - 1) & ~(a - 1)
+def _align(value: int, align: int = 16) -> int:
+    return (value + align - 1) // align * align
 
 
-def build_text() -> bytes:
-    """0x401000: mov rdi,0xdeadbeef ; call strcpy@plt ; call system@plt ; xor eax,eax ; ret"""
+def _build_text() -> bytearray:
+    """构造 .text: 一个带 0x40 栈帧的函数, 三次调用不同导入函数."""
     buf = bytearray()
-
-    # mov rdi, 0xdeadbeef
-    buf += bytes([0x48, 0xC7, 0xC7]) + struct.pack("<I", 0xDEADBEEF)
-
-    # call PLT[0] (strcpy)  —— 下一条指令地址 0x40100c
-    call_addr = TEXT_VADDR + len(buf)
-    disp = PLT_VADDR - (call_addr + 5)
-    buf += bytes([0xE8]) + struct.pack("<i", disp)
-
-    # call PLT[1] (system)
-    call_addr = TEXT_VADDR + len(buf)
-    disp = (PLT_VADDR + 16) - (call_addr + 5)
-    buf += bytes([0xE8]) + struct.pack("<i", disp)
-
-    buf += bytes([0x31, 0xC0])   # xor eax, eax
-    buf += bytes([0xC3])         # ret
-    return bytes(buf)
+    buf += b"\x55"                    # push rbp
+    buf += b"\x48\x89\xe5"            # mov rbp, rsp
+    buf += b"\x48\x83\xec\x40"        # sub rsp, 0x40
+    for _ in CALL_OFFSETS:
+        buf += b"\x48\x8d\x7d\xe0"    # lea rdi, [rbp - 0x20]
+        buf += b"\xe8\x00\x00\x00\x00"  # call rel32 (稍后填)
+    buf += b"\x48\x83\xc4\x40"        # add rsp, 0x40
+    buf += b"\x5d"                    # pop rbp
+    buf += b"\xc3"                    # ret
+    return buf
 
 
-def build_plt() -> bytes:
-    """两个 16 字节的 PLT 条目: jmp qword ptr [rip+disp] + 占位填充."""
-    out = bytearray()
-    for i in range(2):
-        entry_addr = PLT_VADDR + i * 16
-        disp = (GOT_VADDR + i * 8) - (entry_addr + 6)
-        entry = bytearray()
-        entry += bytes([0xFF, 0x25]) + struct.pack("<i", disp)  # jmp [rip+disp]
-        entry += bytes([0x68]) + struct.pack("<I", i)           # push <reloc index>
-        entry += bytes([0xE9, 0x00, 0x00, 0x00, 0x00])          # jmp plt0
-        entry += b"\x00" * (16 - len(entry))
-        out += entry
-    return bytes(out)
+def _build_plt() -> bytes:
+    """每个 stub: ff 25 <disp32> (= jmp qword ptr [rip+disp32]) + 8 字节填充."""
+    stubs = bytearray()
+    for i in range(len(IMPORT_NAMES)):
+        stub_addr = PLT_VADDR + i * 16
+        got_addr = GOT_VADDR + (i + 1) * 8
+        disp = got_addr - (stub_addr + 6)
+        stubs += b"\xff\x25" + struct.pack("<i", disp) + b"\x00" * 10
+    return bytes(stubs)
 
 
-def build_dynstr() -> bytes:
-    # 偏移: 0 -> "", 1 -> "strcpy", 8 -> "system"
-    return b"\x00strcpy\x00system\x00"
+def _build_dynstr() -> tuple[bytes, dict[str, int]]:
+    data = b"\x00"
+    offsets: dict[str, int] = {}
+    for name in IMPORT_NAMES:
+        offsets[name] = len(data)
+        data += name.encode() + b"\x00"
+    return data, offsets
 
 
-def build_dynsym(dynstr_off: dict[str, int]) -> bytes:
-    def sym(name_off: int, info: int) -> bytes:
-        return struct.pack("<IBBHQQ", name_off, info, 0, 0, 0, 0)
+def _build_dynsym(dynstr_offsets: dict[str, int]) -> bytes:
+    def sym(name_off: int) -> bytes:
+        # st_name, st_info(0x12 = GLOBAL FUNC), st_other, st_shndx(0=UNDEF),
+        # st_value, st_size
+        return struct.pack("<IBBHQQ", name_off, 0x12, 0, 0, 0, 0)
 
-    out = sym(0, 0)                                              # 空符号, 必须第一个
-    out += sym(dynstr_off["strcpy"], (STB_GLOBAL << 4) | STT_FUNC)
-    out += sym(dynstr_off["system"], (STB_GLOBAL << 4) | STT_FUNC)
+    out = b"\x00" * 24
+    for name in IMPORT_NAMES:
+        out += sym(dynstr_offsets[name])
     return out
 
 
-def build_rela() -> bytes:
+def _build_rela() -> bytes:
     out = b""
-    for i in range(2):
-        r_offset = GOT_VADDR + i * 8
-        r_info = ((i + 1) << 32) | R_X86_64_JUMP_SLOT
+    for i in range(len(IMPORT_NAMES)):
+        r_offset = GOT_VADDR + (i + 1) * 8
+        r_info = ((i + 1) << 32) | 7   # R_X86_64_JUMP_SLOT
         out += struct.pack("<QQq", r_offset, r_info, 0)
     return out
 
 
-def build_elf(out_path: Path) -> None:
-    dynstr = build_dynstr()
-    dynstr_off = {"strcpy": dynstr.index(b"strcpy"), "system": dynstr.index(b"system")}
-
-    sec = {
-        "text": build_text(),
-        "plt": build_plt(),
-        "dynsym": build_dynsym(dynstr_off),
-        "dynstr": dynstr,
-        "rela": build_rela(),
-    }
-    shstr = b"\x00.text\x00.plt\x00.dynsym\x00.dynstr\x00.rela.plt\x00.shstrtab\x00"
-    name_off = {
-        ".text": shstr.index(b".text"),
-        ".plt": shstr.index(b".plt"),
-        ".dynsym": shstr.index(b".dynsym"),
-        ".dynstr": shstr.index(b".dynstr"),
-        ".rela.plt": shstr.index(b".rela.plt"),
-        ".shstrtab": shstr.index(b".shstrtab"),
-    }
-
-    # ── 计算文件偏移 ──
-    off = _align(64)
-    offsets: dict[str, int] = {}
-    for key in ("text", "plt", "dynsym", "dynstr", "rela"):
-        offsets[key] = off
-        off = _align(off + len(sec[key]))
-    offsets["shstr"] = off
-    off = _align(off + len(shstr))
-    shoff = _align(off)
-
-    # ── ELF header ──
-    e_ident = b"\x7fELF" + bytes([2, 1, 1, 0]) + b"\x00" * 8
-    ehdr = e_ident
-    ehdr += struct.pack("<HHI", 2, 0x3E, 1)          # ET_EXEC, x86-64, version
-    ehdr += struct.pack("<Q", TEXT_VADDR)            # e_entry
-    ehdr += struct.pack("<Q", 0)                     # e_phoff
-    ehdr += struct.pack("<Q", shoff)                 # e_shoff
-    ehdr += struct.pack("<I", 0)                     # e_flags
-    ehdr += struct.pack("<HHHHHH", 64, 0, 0, 64, 7, 6)  # ehsize, phentsize, phnum, shentsize, shnum, shstrndx
-
-    def shdr(name: int, typ: int, flags: int, addr: int, offset: int,
-             size: int, link: int = 0, info: int = 0, align: int = 1,
-             entsize: int = 0) -> bytes:
-        return struct.pack("<IIQQQQIIQQ", name, typ, flags, addr, offset,
-                           size, link, info, align, entsize)
-
-    headers = shdr(0, SHT_NULL, 0, 0, 0, 0)
-    headers += shdr(name_off[".text"], SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, TEXT_VADDR,
-                    offsets["text"], len(sec["text"]), align=16)
-    headers += shdr(name_off[".plt"], SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, PLT_VADDR,
-                    offsets["plt"], len(sec["plt"]), align=16, entsize=16)
-    headers += shdr(name_off[".dynsym"], SHT_DYNSYM, SHF_ALLOC, DYNSYM_VADDR,
-                    offsets["dynsym"], len(sec["dynsym"]), link=4, info=1,
-                    align=8, entsize=24)
-    headers += shdr(name_off[".dynstr"], SHT_STRTAB, SHF_ALLOC, DYNSTR_VADDR,
-                    offsets["dynstr"], len(sec["dynstr"]), align=1)
-    headers += shdr(name_off[".rela.plt"], SHT_RELA, SHF_ALLOC, RELA_VADDR,
-                    offsets["rela"], len(sec["rela"]), link=3, info=2,
-                    align=8, entsize=24)
-    headers += shdr(name_off[".shstrtab"], SHT_STRTAB, 0, 0,
-                    offsets["shstr"], len(shstr), align=1)
-
-    # ── 拼文件 ──
-    buf = bytearray()
-    buf += ehdr
-    for key in ("text", "plt", "dynsym", "dynstr", "rela"):
-        buf += b"\x00" * (offsets[key] - len(buf))
-        buf += sec[key]
-    buf += b"\x00" * (offsets["shstr"] - len(buf))
-    buf += shstr
-    buf += b"\x00" * (shoff - len(buf))
-    buf += headers
-
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_bytes(buf)
-    print(f"[+] 生成测试 ELF: {out_path}  ({len(buf)} bytes)")
-    print(f"    入口 0x{TEXT_VADDR:x}  .text {len(sec['text'])} 字节, "
-          f"2 个 call → strcpy@plt / system@plt")
+def _section_header(name, sh_type, flags, addr, offset, size, link=0, info=0, align=16, entsize=0) -> bytes:
+    return struct.pack(
+        "<IIQQQQIIQQ",
+        name, sh_type, flags, addr, offset, size, link, info, align, entsize,
+    )
 
 
-def main() -> int:
-    out = Path(__file__).parent / "samples" / "test-minimal.elf"
-    args = sys.argv[1:]
-    if args and args[0] in ("-o", "--out"):
-        if len(args) < 2:
-            print("用法: python make_test_elf.py [-o 输出路径]")
-            return 2
-        out = Path(args[1])
-    build_elf(out)
-    return 0
+def make_elf64_with_calls(out_path: str) -> None:
+    text = _build_text()
+    plt = _build_plt()
+    got = b"\x00" * 32
+
+    # 先算各段文件偏移
+    plt_off = _align(TEXT_OFFSET + len(text))
+    got_off = _align(plt_off + len(plt))
+    dynstr_off = _align(got_off + len(got), 8)
+    dynstr, dynstr_offsets = _build_dynstr()
+    dynsym_off = _align(dynstr_off + len(dynstr), 8)
+    dynsym = _build_dynsym(dynstr_offsets)
+    rela_off = _align(dynsym_off + len(dynsym), 8)
+    rela = _build_rela()
+    shstr_off = _align(rela_off + len(rela), 8)
+
+    shstr = b"\x00.text\x00.plt\x00.got.plt\x00.dynstr\x00.dynsym\x00.rela.plt\x00.shstrtab\x00"
+    name_text, name_plt, name_got = 1, 7, 12
+    name_dynstr, name_dynsym, name_rela, name_shstr = 21, 29, 37, 47
+
+    shoff = _align(shstr_off + len(shstr), 8)
+
+    # 填充 .text 里三处 call 的 rel32
+    for off, name in zip(CALL_OFFSETS, IMPORT_NAMES):
+        call_addr = TEXT_VADDR + off
+        target = PLT_VADDR + IMPORT_NAMES.index(name) * 16
+        rel32 = target - (call_addr + 5)
+        text[off + 1:off + 5] = struct.pack("<i", rel32)
+
+    # ELF header
+    e_ident = b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 8
+    ehdr = e_ident + struct.pack(
+        "<HHIQQQIHHHHHH",
+        3,        # ET_DYN
+        0x3E,     # EM_X86_64
+        1,        # e_version
+        TEXT_VADDR,
+        0,        # e_phoff
+        shoff,
+        0,        # e_flags
+        64, 0, 0, 64, 8, 7,
+    )
+
+    section_headers = b"\x00" * 64
+    section_headers += _section_header(name_text, 1, 6, TEXT_VADDR, TEXT_OFFSET, len(text))
+    section_headers += _section_header(name_plt, 1, 6, PLT_VADDR, plt_off, len(plt))
+    section_headers += _section_header(name_got, 1, 3, GOT_VADDR, got_off, len(got), align=8, entsize=8)
+    section_headers += _section_header(name_dynstr, 3, 2, 0, dynstr_off, len(dynstr), align=1)
+    section_headers += _section_header(name_dynsym, 11, 2, 0, dynsym_off, len(dynsym), link=4, info=1, align=8, entsize=24)
+    section_headers += _section_header(name_rela, 4, 2, 0, rela_off, len(rela), link=5, info=1, align=8, entsize=24)
+    section_headers += _section_header(name_shstr, 3, 0, 0, shstr_off, len(shstr), align=1)
+
+    blob = bytearray(ehdr)
+    blob += b"\x00" * (TEXT_OFFSET - len(blob))
+    for block, off in ((text, TEXT_OFFSET), (plt, plt_off), (got, got_off),
+                       (dynstr, dynstr_off), (dynsym, dynsym_off), (rela, rela_off),
+                       (shstr, shstr_off)):
+        if len(blob) > off:
+            raise RuntimeError(f"布局重叠: 期望偏移 {off}, 实际 {len(blob)}")
+        blob += b"\x00" * (off - len(blob))
+        blob += block
+    blob += b"\x00" * (shoff - len(blob))
+    blob += section_headers
+
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_bytes(bytes(blob))
+    print(f"[✓] 生成测试 ELF: {out_path}  ({out.stat().st_size} bytes)")
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    make_elf64_with_calls(str(Path(__file__).parent.parent / "samples" / "test-minimal.elf"))

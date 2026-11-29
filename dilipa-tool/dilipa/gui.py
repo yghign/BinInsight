@@ -22,7 +22,9 @@ from .cli import (
     _suggest_fix,
     ElfInfo,
 )
+from .disassembler import UnsupportedArchError
 from .danger_funcs import safe_replace, cwe_of
+from .pltmap import build_plt_map
 
 
 APP_TITLE = f"Dilipa v{__version__} — ELF 二进制微补丁工具"
@@ -93,18 +95,20 @@ class DilipaApp(tk.Tk):
         tab_call = ttk.Frame(self._nb, padding=6)
         self._nb.add(tab_call, text="危险调用")
 
-        cols = ("addr", "func", "cwe", "safe_alt", "suggest")
+        cols = ("addr", "func", "cwe", "risk", "safe_alt", "suggest")
         self._tree = ttk.Treeview(tab_call, columns=cols, show="headings", selectmode="browse")
         self._tree.heading("addr", text="地址")
         self._tree.heading("func", text="危险函数")
         self._tree.heading("cwe", text="CWE")
+        self._tree.heading("risk", text="栈风险")
         self._tree.heading("safe_alt", text="安全替代")
         self._tree.heading("suggest", text="修复建议")
         self._tree.column("addr", width=90, anchor="center")
-        self._tree.column("func", width=130, anchor="w")
-        self._tree.column("cwe", width=90, anchor="center")
-        self._tree.column("safe_alt", width=130, anchor="w")
-        self._tree.column("suggest", width=280, anchor="w")
+        self._tree.column("func", width=120, anchor="w")
+        self._tree.column("cwe", width=80, anchor="center")
+        self._tree.column("risk", width=110, anchor="center")
+        self._tree.column("safe_alt", width=120, anchor="w")
+        self._tree.column("suggest", width=260, anchor="w")
 
         vsb = ttk.Scrollbar(tab_call, orient="vertical", command=self._tree.yview)
         self._tree.configure(yscrollcommand=vsb.set)
@@ -202,13 +206,24 @@ class DilipaApp(tk.Tk):
 
         try:
             code = _read_text_section(elf_path, info)
-            result = disassemble(code, info.text_vaddr or 0, info.arch, info.bits)
+            pltmap = build_plt_map(elf_path)
+            result = disassemble(code, info.text_vaddr or 0, info.arch, info.bits,
+                                 pltmap=pltmap, endian=info.endian)
+        except UnsupportedArchError as e:
+            msg = (f"{e}\n\n"
+                   f"你加载的是 {info.arch} {info.bits} 位文件。\n"
+                   f"如果是 ESP32/ESP8266 (Xtensa), 可改用 Ghidra / radare2 反汇编;\n"
+                   f"建议先用 samples/test-minimal.elf 或 x86-64 的 ELF 验证工具流程。")
+            self.after(0, lambda: messagebox.showwarning("架构暂不支持", msg))
+            self.after(0, lambda: self._status_var.set(f"暂不支持 {info.arch} 架构"))
+            return
         except Exception as e:
             self.after(0, lambda: messagebox.showerror("反汇编失败", str(e)))
             return
 
         self.current_info = info
         self._last_result = result
+        self._last_pltmap = pltmap
         self._last_calls = call_sites_to_dicts(result.call_sites)
 
         # 回主线程刷新 UI
@@ -216,8 +231,14 @@ class DilipaApp(tk.Tk):
         self.after(0, self._render_calls, result.call_sites)
         self.after(0, self._render_disasm, result.instructions, result.call_sites)
         dangerous = [c for c in self._last_calls if c["is_dangerous"]]
+        if dangerous:
+            hint = ""
+        elif result.call_sites:
+            hint = " · 未发现危险函数 ✓"
+        else:
+            hint = " · 未解析到任何 call (静态链接且符号被裁剪 / 非常规调用约定)"
         self.after(0, lambda: self._status_var.set(
-            f"✓ 指令 {len(result.instructions)} 条 · Call {len(result.call_sites)} 处 · 危险 {len(dangerous)} 处"
+            f"✓ 指令 {len(result.instructions)} 条 · Call {len(result.call_sites)} 处 · 危险 {len(dangerous)} 处{hint}"
         ))
 
     def _on_pseudo_c(self) -> None:
@@ -279,8 +300,16 @@ class DilipaApp(tk.Tk):
             f"  虚拟地址:{info.text_vaddr}",
             f"  大小:    {info.text_size} bytes",
             f"",
-            f"段列表 ({len(info.sections)}):",
         ]
+        pm = getattr(self, "_last_pltmap", None)
+        if pm is not None:
+            parts += [
+                f"符号解析:",
+                f"  PLT stub:  {len(pm.name_to_stub)} 个",
+                f"  静态函数:  {len(pm.sym_to_name)} 个",
+                f"",
+            ]
+        parts.append(f"段列表 ({len(info.sections)}):")
         for s in info.sections:
             parts.append(f"  · {s}")
         self._info_text.insert("end", "\n".join(parts))
@@ -293,10 +322,17 @@ class DilipaApp(tk.Tk):
             if not cs.is_dangerous:
                 continue  # 表格只显示危险的
             fix_hint = _suggest_fix(cs.target_func, cs.safe_alt) if cs.safe_alt else ""
+            if cs.risk_level == "high":
+                risk_text = f"高 (缓冲区 {cs.stack_capacity}B)" if cs.stack_capacity else "高"
+            elif cs.risk_level == "medium":
+                risk_text = "中"
+            else:
+                risk_text = "—"
             self._tree.insert("", "end", values=(
                 hex(cs.address),
                 cs.target_func,
                 cs.cwe or "",
+                risk_text,
                 cs.safe_alt or "",
                 fix_hint,
             ))

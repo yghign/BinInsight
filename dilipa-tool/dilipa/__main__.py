@@ -8,6 +8,13 @@
 """
 import sys
 
+# 兼容直接运行本文件的场景 (PyCharm "Run __main__.py" / 双击):
+# 此时没有包上下文, 相对导入会失败, 手动补上父目录和包名.
+if __package__ is None or __package__ == "":
+    import os
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    __package__ = "dilipa"
+
 
 def _gui_launched():
     from .gui import run_gui

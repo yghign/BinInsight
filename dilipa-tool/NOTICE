@@ -1,0 +1,71 @@
+Dilipa — 第三方代码与许可说明
+================================
+
+本项目主体采用 MIT 许可证, 但包含下列第三方代码, 其原始许可随之保留.
+
+
+1) Patcherex (Shellphish / angr 团队) — BSD-2-Clause
+----------------------------------------------------
+
+上游仓库:  https://github.com/angr/patcherex
+上游许可:  Copyright (c) 2015, The Regents of the University of California
+           (上游 LICENSE 仅含两条款, 即 BSD-2-Clause; 全文见下)
+
+被移植的文件与函数:
+  patcherex/backends/detourbackends/_elf.py
+    - find_space()                        → dilipa/patch_backend.py :: PatchBackend.find_space()
+    - setup_headers() 的 try_reuse_unused_space 分支
+                                          → dilipa/patch_backend.py :: PatchBackend.alloc_code()
+
+本项目的修改:
+  * 移除对 angr / cle 的依赖: 虚拟地址→文件偏移改由 PT_LOAD 程序头与
+    SHF_ALLOC section 自行换算, 并新增 section 间隙与已分配块的回退翻译.
+  * 移除对 compilerex / clang 的依赖: 只接受已汇编好的机器码 bytes.
+  * 未移植段扩展与 PT_NOTE 替换: 空间不足时抛 InsufficientSpaceError.
+  * 新增无程序头 (无 PT_LOAD) ELF 的 section 间隙探测分支.
+
+原始许可声明全文:
+
+注: 上游 LICENSE 逐字原文另存于本目录 LICENSE.patcherex, 仅含两条款 (BSD-2-Clause)。
+    下文第三条 "Neither the name of the copyright holder..." 为 BSD-3 通用条款,
+    不属于上游文本, 列出仅为完整呈现常见 BSD 条款, 再分发以上游 LICENSE.patcherex 为准。
+
+Copyright (c) 2015, The Regents of the University of California
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+* Redistributions of source code must retain the above copyright notice, this
+  list of conditions and the following disclaimer.
+
+* Redistributions in binary form must reproduce the above copyright notice,
+  this list of conditions and the following disclaimer in the documentation
+  and/or other materials provided with the distribution.
+
+* Neither the name of the copyright holder nor the names of its
+  contributors may be used to endorse or promote products derived from
+  this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+
+2) 运行期依赖 (通过 pip 安装, 未复制其源码)
+--------------------------------------------
+
+  capstone    — 反汇编引擎, BSD-3-Clause
+  pyelftools  — ELF 解析, 公有领域 / BSD (见上游)
+  click       — CLI 框架, BSD-3-Clause
+  pwntools    — 可选依赖 (MIT), 装上后 pwnlib.elf.ELF 提供 PLT/GOT 解析.
+                本项目仅在 dilipa/pltmap.py 中调用其公开 API (ELF.plt /
+                ELF.got / ELF.functions), 未复制其源码; 未安装时自动回退
+                到内置的 pyelftools 实现.

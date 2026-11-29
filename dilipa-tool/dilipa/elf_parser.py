@@ -42,6 +42,8 @@ def parse_elf(path: str | Path) -> ElfInfo:
             "EM_ARM": "ARM",
             "EM_MIPS": "MIPS",
             "EM_PPC": "PPC",
+            "EM_XTENSA": "Xtensa",
+            "EM_RISCV": "RISC-V",
         }
         arch = arch_map.get(str(machine), str(machine))
 
@@ -77,7 +79,7 @@ def parse_elf(path: str | Path) -> ElfInfo:
                 sec = elf.get_section_by_name(sec_name)
             except KeyError:
                 continue
-            if sec is None or sec["sh_type"] != "SHT_SYMTAB":
+            if sec is None or sec["sh_type"] not in ("SHT_SYMTAB", "SHT_DYNSYM"):
                 continue
             # iter_symbols 是 pyelftools Section 的真实方法, 类型 stub 没声明 → 忽略
             for sym in sec.iter_symbols():  # type: ignore[attr-defined]
