@@ -1,3 +1,8 @@
 pyelftools>=0.29
 capstone>=5.0
 click>=8.0
+
+# 可选依赖: 装上后 PLT/GOT 解析优先走 pwnlib.elf (覆盖 .plt.sec / ARM stub /
+# 符号版本等形态); 不装则自动回退到内置的 pyelftools 解析, 功能不中断.
+# 安装: pip install pwntools
+# pwntools>=4.9

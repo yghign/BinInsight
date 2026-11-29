@@ -6,9 +6,12 @@
 
 | 子命令 | 作用 | 输出 |
 |--------|------|------|
-| `dilipa analyze <elf>` | 扫描 .text 段中的危险函数调用 | `dilipa-report.json` |
+| `dilipa analyze <elf>` | 扫描 .text 段中的危险函数调用, 解析 PLT 符号, 估算栈风险 | `dilipa-report.json` |
 | `dilipa lift <elf>`    | 反汇编 .text 段 + 伪 C + 修改建议 | `ast-diff.json` |
-| `dilipa patch <elf> --replace strcpy:strncpy` | 预览替换哪些 call 目标 | `patched.json` (预览) |
+| `dilipa patch <elf> --replace strcpy:strncpy` | 等长改写 `call rel32`, 重定向到安全函数的 PLT stub | `patched.elf` + `patched.json` |
+| `dilipa patch ... --detour` | 目标函数没有 PLT stub 时 (如 `-fno-plt` 编译), 在已加载空隙注入 `jmp [rip+GOT]` 跳板 | 同上, `patched.json` 多 `detours` 字段 |
+| `dilipa verify <原文件> <补丁文件>` | 差分验证: 指令数/字节差异/危险调用变化 (自动识别 `--detour` 注入的跳板) | `verify-report.json` |
+| `dilipa space <elf>` | 列出可注入代码的已加载空隙 (code cave) —— `--detour` 的前置检查 | 终端清单, 可选 JSON |
 
 ## 快速开始
 
@@ -18,6 +21,10 @@
 pip install -r requirements.txt
 python -m dilipa --help
 ```
+
+可选: `pip install pwntools` 后, PLT/GOT 解析会优先走 `pwnlib.elf`
+(覆盖 `.plt.sec` / ARM stub / 符号版本等形态); 不装则自动回退到内置的
+pyelftools 解析, 功能不中断.
 
 ### 方式二: PyInstaller 打包 (推荐分发用)
 
@@ -40,15 +47,75 @@ pyinstaller --onefile --name dilipa dilipa/__main__.py \
 # 1. 编译一个漏洞百出的测试程序 (Kali / Linux)
 gcc -fno-pic -no-pie target.c -o target.elf
 
-# 2. Dilipa 扫描
+# 2. Dilipa 扫描 (会自动解析 .rela.plt / PLT stub, 还原函数名)
 dilipa analyze target.elf -o report.json
 
 # 3. Dilipa 反汇编 + 修改建议
 dilipa lift target.elf -o ast-diff.json
 
-# 4. 在浏览器打开 BinInsight Dilipa 工作台,
-#    把这两个 JSON 拖进去就能看到真实数据的可视化
+# 4. 写出等长补丁 (只改 call 的 4 字节 rel32)
+dilipa patch target.elf --replace strcpy:strncpy --out patched.elf
+
+# 5. 差分验证补丁
+dilipa verify target.elf patched.elf -o verify-report.json
+
+# 6. 在浏览器打开 BinInsight Dilipa 工作台,
+#    把 JSON 拖进去就能看到真实数据的可视化
 ```
+
+### 本机无 Linux 编译器时
+
+```bash
+python scripts/make_test_elf.py
+# 生成 samples/test-minimal.elf (带 .dynsym / .rela.plt 的完整 fixture)
+dilipa analyze samples/test-minimal.elf
+dilipa patch samples/test-minimal.elf --replace strcpy:strncpy --out samples/patched.elf
+dilipa verify samples/test-minimal.elf samples/patched.elf
+```
+
+### `--detour` 的可复现验证
+
+`test-minimal.elf` 的三个导入函数都有 PLT stub, 走不到 detour 分支;
+`detour-fno-plt.elf` 特意让 `strncpy` **只有 GOT 槽、没有 PLT stub**
+(模拟 `-fno-plt` 编译), 用来验证跳板注入:
+
+```bash
+python scripts/make_detour_elf.py samples/detour-fno-plt.elf
+dilipa space samples/detour-fno-plt.elf          # 先看哪里有 6 字节空隙
+dilipa patch samples/detour-fno-plt.elf --replace scanf:strncpy \
+       --detour --out samples/detour-patched.elf
+dilipa verify samples/detour-fno-plt.elf samples/detour-patched.elf
+```
+
+期望结果: 注入 `jmp qword ptr [rip+0x1e2]` 一条 6 字节跳板, 两处 `call scanf`
+改写为指向跳板, 文件大小 1008 → 1008 不变, verify 七项全 PASS.
+
+## 算法来源
+
+### 运行期依赖 (import 使用, 未复制源码)
+
+| 依赖 | 许可 | 用途 |
+|------|------|------|
+| pyelftools | 公有领域 / BSD | ELF 结构、段表、重定位、符号表 |
+| capstone | BSD-3-Clause | 多架构反汇编 |
+| click | BSD-3-Clause | CLI 框架 |
+| **pwntools** (可选) | MIT | `pwnlib.elf.ELF` 提供 PLT/GOT/函数符号解析。装上则 `pltmap.py` 优先走它 (覆盖 `.plt.sec` / ARM stub / 符号版本), 未装自动回退到内置 pyelftools 实现 |
+
+### 直接复用的开源代码 (移植, 非 import)
+
+| 来源 | 许可 | 落地位置 |
+|------|------|----------|
+| **Patcherex** (Shellphish/angr) `backends/detourbackends/_elf.py` | BSD-2-Clause | [dilipa/patch_backend.py](dilipa/patch_backend.py): `find_space()` 已加载空隙探测、`alloc_code()` 空隙分配. 上游的 angr/cle/clang 依赖已剥离, 详见 [NOTICE](NOTICE) 与 [LICENSE.patcherex](LICENSE.patcherex) |
+
+### 参考论文的设计思想 (算法步骤为自研)
+
+| 论文 | 借鉴的是什么 | 自研部分 |
+|------|--------------|----------|
+| Match&Mend (arXiv:2510.14384) | 最小侵入的补丁目标 | 等长 call rel32 改写 (上游论文实际会插入代码并增大体积, 本项目不采用) |
+| PRD (arXiv:2202.12336) | 以符号/接口定位函数级修补点 | `.rela.plt` + PLT stub → 函数名映射 |
+| SCRIBE (arXiv:2605.02121) | 写回二进制时保持布局约束的意识 | 四条补丁不变量为自研工程约束, 非该文机制 |
+| Stack BO LLM (JCVI 2026, 22:81) | CWE-121 的问题定义与静态预筛信号 | 栈帧/缓冲容量启发式 (该文用 Ghidra 栈区域恢复 + LLM, 不用函数序言) |
+| Patch Validation (arXiv:2603.06858) | 补丁应用后必须再验证的原则 | `verify` 的 7 项结构断言 (该文是动态 PoC+ 测试, 方法不同) |
 
 ## 支持的危险函数
 
@@ -64,32 +131,54 @@ dilipa lift target.elf -o ast-diff.json
 ## 架构支持
 
 - **完整**: x86-64 (本机测试)
+- **可用**: RISC-V 32/64 (含 C 压缩扩展, 已在 ESP32-P4 ROM 上实测 2448 个调用点)
 - **需验证**: i386, ARM64, ARM, MIPS (Capstone 支持, 未真机测试)
+- 不支持的架构 (如 Xtensa) 会明确报错, 不再输出错误的 x86 反汇编
+
+调用识别按架构区分: x86 `call` / ARM `bl,blx` / ARM64 `bl` / MIPS `jal` /
+RISC-V `jal,c.jal`. 间接调用 (`call [rax]`, `blr x8`, `jalr`) 没有静态目标, 不计入调用点.
 
 ## 限制
 
 - Dilipa **不集成 Ghidra** — 这是有意简化, 让工具保持轻量
 - 只支持 ELF 格式 (Linux / Unix 二进制), Windows PE 暂不支持
-- `patch` 子命令目前是 **预览模式** (输出 JSON, 不直接改二进制), 真实重写需要 code cave 分析 + keystone 汇编器
+- `patch` 只能改写 **直接 call** 的 `rel32` 操作数。默认要求替代函数已被目标程序导入;
+  加 `--detour` 后放宽为「GOT 里有槽位即可」——在已加载 RE 空隙注入 6 字节
+  `jmp qword ptr [rip+disp32]` 跳板, 把 call 指过去, 文件总大小仍不变
+- `--detour` 的跳板是 x86-64 形态; 其他架构的跳板尚未实现 (会明确报错, 不会写坏文件)
+  (否则没有可指向的 PLT stub). 这种约束换来的是绝对安全的等长补丁:
+  文件大小、段布局、指令边界都不变
+- 不支持间接调用 `call [rax]`; 需要新增代码的替换 (例如 `strcpy → 自写检查函数`)
+  要走 detour: 先用 `patch_backend.PatchBackend.inject()` 把跳板机器码写进已加载空隙,
+  再把返回地址通过 `apply_call_rewrites(..., extra_targets=[地址])` 登记后重定向.
+  该路径目前是 API 级能力, CLI 只暴露只读的 `space` 探测;
+  未移植段扩展, 空隙不够时会显式报 `InsufficientSpaceError`, 不会靠扩大文件来腾空间
+- 栈容量是线性扫描启发式估算, 不是精确的数据流分析
 
 ## 目录结构
 
 ```
 dilipa-tool/
 ├── dilipa/               # Python 包
-│   ├── cli.py            # click 子命令入口
+│   ├── cli.py            # click 子命令入口 (analyze/lift/patch/verify/space)
 │   ├── elf_parser.py     # pyelftools 解析
-│   ├── disassembler.py   # capstone 反汇编 + call 扫描
+│   ├── pltmap.py         # .rela.plt + PLT stub → 函数名映射
+│   ├── disassembler.py   # capstone 反汇编 + call 扫描 + 栈帧启发式
+│   ├── patcher.py        # 等长 call rel32 改写 + 不变量校验
+│   ├── patch_backend.py  # 已加载空隙探测/分配/注入 (移植自 Patcherex)
 │   ├── danger_funcs.py   # 危险函数名单
 │   └── __main__.py
-├── scripts/              # 辅助脚本
-├── samples/              # 示例 C 源码
+├── scripts/              # 辅助脚本 (含测试 ELF 生成器)
+├── samples/              # 示例 C 源码 + fixture
 ├── build_windows.bat     # Windows 一键打包
 ├── requirements.txt
 ├── setup.py
+├── NOTICE                # 第三方代码来源与许可说明
+├── LICENSE.patcherex     # Patcherex 上游许可原文
 └── README.md
 ```
 
 ## 许可证
 
-MIT
+MIT (主体). `dilipa/patch_backend.py` 含移植自 Patcherex 的代码, 为 BSD-2-Clause,
+来源与许可全文见 [NOTICE](NOTICE) 与 [LICENSE.patcherex](LICENSE.patcherex).
