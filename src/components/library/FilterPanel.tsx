@@ -13,7 +13,6 @@ const DIFFS: { value: LibraryDifficulty; label: string }[] = [
   { value: 'intermediate', label: '中难度' },
   { value: 'advanced', label: '高难度' },
 ];
-const CHAPTERS = [0, 1];
 const SCENES: LibraryScene[] = ['Web', 'API', '系统', '网络', '云', '移动', 'AI', '通用'];
 const KINDS: { value: 'vuln' | 'method'; label: string }[] = [
   { value: 'vuln', label: '漏洞卡' },
@@ -66,7 +65,9 @@ export default function FilterPanel({
   onClear: () => void;
   hasFilter: boolean;
 }) {
-  const chapterOptions = CHAPTERS.filter((c) => items.some((i) => i.chapter === c)).map((c) => ({ value: c, label: CHAPTER_NAMES[c] ?? `主题 ${c}` }));
+  const chapterOptions = Array.from(new Set(items.map((i) => i.chapter)))
+    .sort((a, b) => a - b)
+    .map((c) => ({ value: c, label: CHAPTER_NAMES[c] ?? `主题 ${c}` }));
   const sceneOptions = SCENES.filter((s) => items.some((i) => (i.scene ?? []).includes(s))).map((s) => ({ value: s, label: s }));
 
   return (
