@@ -94,6 +94,12 @@ dilipa verify samples/detour-fno-plt.elf samples/detour-patched.elf
 
 ### `--guard` 的可复现验证
 
+> **状态：实验性。** 本功能在合成 fixture 上完整可用，但在真实二进制上受两道硬约束限制，多数场景无法使用：
+> - **空间**：wrapper 需 43 字节已加载可执行空隙。实测真实 ELF 的最大 RE 空隙——Ubuntu coreutils 4~48 字节（`ls` 16、`mv` 48）、Alpine coreutils 13 字节。多数文件凑不出 43 字节连续空隙。
+> - **容量**：需要静态确认目标栈缓冲区大小。现代发行版用 `-O2` 编译，栈帧形态与启发式假设（`sub rsp,N` + `lea rdi,[rbp-X]`）不符，实测 Alpine coreutils 的 55 处 `strcpy` 全部报 `capacity-unknown`。
+>
+> 同时也要写清它成立的部分：在满足「有洞 + 有空间 + 容量可确认」的二进制上（如仓库自带 `samples/guard-target.elf`），截断行为经 Unicorn 语义测试证明真实生效，非「换函数名」的假修复。
+
 `--guard` 不换函数名, 而是在已加载 RE 空隙注入一个 **43 字节、零外部调用**的有界拷贝
 wrapper, 把 `call strcpy@plt` 改指它。语义 = `strncpy(dst, src, CAP-1); dst[CAP-1]=0`。
 容量以 `mov ecx, imm32` 固化为立即数; wrapper 内无任何 `call` → 无栈对齐问题, 只改
@@ -204,6 +210,7 @@ RISC-V `jal,c.jal`. 间接调用 (`call [rax]`, `blr x8`, `jalr`) 没有静态�
   该路径目前是 API 级能力, CLI 只暴露只读的 `space` 探测;
   未移植段扩展, 空隙不够时会显式报 `InsufficientSpaceError`, 不会靠扩大文件来腾空间
 - 栈容量是线性扫描启发式估算, 不是精确的数据流分析
+- **定位边界**: Dilipa 只做**调用重定向与跳板注入**, 不做控制流分析、不做漏洞挖掘、不处理加壳/反混淆/自修改代码; `audit` 只读评估加固覆盖, 不改二进制
 
 ## 目录结构
 

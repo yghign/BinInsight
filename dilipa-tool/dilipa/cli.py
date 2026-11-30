@@ -242,7 +242,7 @@ def lift(elf: str, output: str, func: str | None) -> None:
 @click.option(
     "--guard",
     is_flag=True,
-    help="注入有界拷贝 wrapper, 按栈缓冲区容量截断 strcpy 的超长输入 (容量不可确认即拒绝, 不降级)",
+    help="注入有界拷贝 wrapper, 按栈缓冲区容量截断 strcpy 的超长输入 (容量不可确认即拒绝, 不降级) (实验性: 需 ≥43 字节已加载可执行空隙, 真实二进制多不满足)",
 )
 @click.option(
     "--capacity",
