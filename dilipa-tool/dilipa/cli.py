@@ -31,6 +31,8 @@ from .patch_backend import (
     InsufficientSpaceError,
     Perm,
 )
+from .guard import apply_guard_patch
+from .wrapper import WrapperError, WrapperSpec, verify_wrapper_encoding, capacity_from_wrapper, CAPACITY_IMM_OFFSET
 
 # x86-64 的 `jmp qword ptr [rip+disp32]` 共 6 字节, 与 PLT stub 同形
 JMP_RIP_SIZE = 6
@@ -237,12 +239,25 @@ def lift(elf: str, output: str, func: str | None) -> None:
     is_flag=True,
     help="替代函数无现成 PLT stub 时, 在已加载空隙注入 jmp [rip+GOT] 跳板",
 )
+@click.option(
+    "--guard",
+    is_flag=True,
+    help="注入有界拷贝 wrapper, 按栈缓冲区容量截断 strcpy 的超长输入 (容量不可确认即拒绝, 不降级)",
+)
+@click.option(
+    "--capacity",
+    multiple=True,
+    default=None,
+    help="手动覆盖某 strcpy 调用点的容量, 形如 0x100f=64 (地址按十六进制, 容量可十进制或 0xNN)", 
+)
 def patch(
     elf: str,
     replace: tuple[tuple[str, ...], ...],
     out: str,
     dry_run: bool,
     detour: bool,
+    guard: bool,
+    capacity: tuple[str, ...],
 ) -> None:
     """把 call 的 rel32 重定向到安全函数的 PLT stub.
 
@@ -254,8 +269,8 @@ def patch(
     指过去. 跳板只读 GOT, 不复制被调函数代码, 文件总大小仍不变.
     空间分配算法移植自 Patcherex (BSD-2), 见 patch_backend.py.
     """
-    if not replace:
-        click.echo("[!] 至少指定一个 --replace old:new", err=True)
+    if not replace and not guard:
+        click.echo("[!] 至少要指定一个 --replace old:new, 或加 --guard", err=True)
         sys.exit(1)
 
     info = parse_elf(elf)
@@ -270,6 +285,17 @@ def patch(
     except UnsupportedArchError as e:
         click.echo(f"[!] {e}", err=True)
         sys.exit(1)
+
+    # --guard: 注入有界拷贝 wrapper. 独立路径，优先于 --replace；失败显式报错、不降级。
+    if guard:
+        _do_guard_patch(elf, info, result, pltmap, out, dry_run, capacity)
+        return
+
+    click.echo(
+        "[!] --replace 只改 call 目标, 不补长度检查; strncpy 等替代的第三参数取自栈上残留值, "
+        "不保证安全. 要真正按容量拦截超长输入, 请用 --guard.",
+        err=True,
+    )
 
     repl_map: dict[str, str] = {}
     for pair in replace:
@@ -507,17 +533,43 @@ def verify(original: str, patched: str, output: str) -> None:
     # `call <跳板地址>` 会被当成未知目标, 差分验证就会误判成"没改过".
     # 跳板清单从 patch 子命令写出的同名 JSON 里读 (与 patched.elf 同目录).
     detours: list[dict] = []
+    injections: list[dict] = []
+    injection_record_missing = False
     detour_json = Path(patched).with_suffix(".json")
     if detour_json.exists():
         try:
             payload = json.loads(detour_json.read_text(encoding="utf-8"))
             detours = list(payload.get("detours") or [])
+            injections = list(payload.get("injections") or [])
         except (OSError, ValueError):
             detours = []
+            injections = []
+            injection_record_missing = True
+    else:
+        injection_record_missing = True
+    if injection_record_missing:
+        # 找不到注入记录时，wrapper 三项断言会对空列表空真 PASS —— 极危险。
+        # 不能因缺 json 直接 FAIL（--replace 等无注入记录的正常用法会误伤），
+        # 但必须在 stderr 明确告警，并在报告里标记 injection_record_missing。
+        click.echo(
+            f"[!] 未找到可读的 {detour_json.name}，注入记录无法登记"
+            "（若该补丁未使用 --guard/--detour，可忽略；若用了，请带上同名 json 再验证）",
+            err=True,
+        )
     for blk in detours:
         try:
             vaddr = int(blk["vaddr"])
             func = str(blk["func"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        pm_p.stub_to_name[vaddr] = func
+        pm_p.name_to_stub.setdefault(func, vaddr)
+    # --guard 注入的 wrapper 块同理需要登记：否则补丁后的 `call <wrapper地址>` 解析不出名字，
+    # diff/dangerous_calls 两项都会误判。
+    for blk in injections:
+        try:
+            vaddr = int(blk["vaddr"])
+            func = str(blk["func_name"])
         except (KeyError, TypeError, ValueError):
             continue
         pm_p.stub_to_name[vaddr] = func
@@ -579,6 +631,14 @@ def verify(original: str, patched: str, output: str) -> None:
         except (KeyError, TypeError, ValueError):
             continue
         allowed_offsets.update(range(off, off + size))
+    # --guard 注入的 wrapper 块同理: 原本是空隙(0x00), 注入后变机器码, 差异合法
+    for blk in injections:
+        try:
+            off = int(blk["file_offset"])
+            size = len(bytes.fromhex(str(blk["bytes"])))
+        except (KeyError, TypeError, ValueError):
+            continue
+        allowed_offsets.update(range(off, off + size))
 
     outside = [r for r in diff if any(i not in allowed_offsets for i in range(*r))]
     add(
@@ -609,6 +669,75 @@ def verify(original: str, patched: str, output: str) -> None:
             "原文件存在危险调用, 补丁必须至少改写一处",
         )
 
+    # 5) --guard 注入块的三项断言（无注入时三项空过 → --replace/--detour 零回归）
+    exec_ranges: list[tuple[int, int]] = []
+    try:
+        from elftools.elf.elffile import ELFFile as _ELFFile
+        from elftools.elf.constants import SH_FLAGS as _SH_FLAGS
+        with open(patched, "rb") as _f:
+            _e = _ELFFile(_f)
+            for _seg in _e.iter_segments():
+                if _seg["p_type"] == "PT_LOAD" and (_seg["p_flags"] & 1):   # PF_X
+                    _va = int(_seg["p_vaddr"])
+                    exec_ranges.append((_va, _va + int(_seg["p_filesz"])))
+            if not exec_ranges:
+                # 无程序头（测试 fixture / 固件）：按 SHF_ALLOC section 估算可执行区间。
+                # 注入块通常落在「可执行节」之后的空隙里，需把该空隙也视作可执行。
+                _alloc = [s for s in _e.iter_sections() if s["sh_flags"] & _SH_FLAGS.SHF_ALLOC]
+                _sorted = sorted(_alloc, key=lambda s: (int(s["sh_addr"]), int(s["sh_size"])))
+                for _prev, _nxt in zip(_sorted, _sorted[1:]):
+                    if _prev["sh_flags"] & _SH_FLAGS.SHF_EXECINSTR:
+                        _s = int(_prev["sh_addr"]) + int(_prev["sh_size"])
+                        _t = int(_nxt["sh_addr"])
+                        if _t > _s:
+                            exec_ranges.append((_s, _t))       # 可执行节之后的空隙
+                for _s in _alloc:
+                    if _s["sh_flags"] & _SH_FLAGS.SHF_EXECINSTR and int(_s["sh_size"]) > 0:
+                        exec_ranges.append((int(_s["sh_addr"]), int(_s["sh_addr"]) + int(_s["sh_size"])))
+    except Exception:
+        exec_ranges = []
+
+    inj_ok_space = inj_ok_decode = inj_ok_cap = True
+    space_detail: list[str] = []
+    decode_detail: list[str] = []
+    cap_detail: list[str] = []
+    for blk in injections:
+        try:
+            vaddr = int(blk["vaddr"])
+            fo = int(blk["file_offset"])
+            cap = int(blk["capacity"])
+            raw = bytes.fromhex(str(blk["bytes"]))
+        except (KeyError, TypeError, ValueError):
+            inj_ok_space = inj_ok_decode = inj_ok_cap = False
+            space_detail.append("注入块字段缺失")
+            continue
+        n = len(raw)
+        wbytes = bytes(data_p[fo:fo + n])   # 从补丁后文件读，验证对文件的篡改
+
+        in_exec = any(s <= vaddr and vaddr + n <= e for s, e in exec_ranges)
+        bytes_match = (wbytes == raw)
+        if not (in_exec and bytes_match and n > 0):
+            inj_ok_space = False
+            space_detail.append(f"{hex(vaddr)} exec={in_exec} bytes_match={bytes_match}")
+
+        try:
+            verify_wrapper_encoding(wbytes, WrapperSpec(func="strcpy", capacity=cap))
+        except WrapperError as _e:
+            inj_ok_decode = False
+            decode_detail.append(f"{hex(vaddr)}: {_e}")
+
+        imm = capacity_from_wrapper(wbytes)
+        if imm != cap:
+            inj_ok_cap = False
+            cap_detail.append(f"{hex(vaddr)}: imm={imm} vs capacity={cap}")
+
+    add("wrapper_injected_in_exec_space", inj_ok_space,
+        f"{len(injections)} 注入块; " + ("; ".join(space_detail) or "均落在已加载可执行段且字节一致"))
+    add("wrapper_decodes_as_expected", inj_ok_decode,
+        f"{len(injections)} 注入块; " + ("; ".join(decode_detail) or "反汇编序列与模板逐条一致"))
+    add("wrapper_capacity_matches", inj_ok_cap,
+        f"{len(injections)} 注入块; " + ("; ".join(cap_detail) or "mov ecx,imm 与报告容量一致"))
+
     passed = all(c["passed"] for c in checks)
     report = {
         **_header(info_p),
@@ -616,6 +745,7 @@ def verify(original: str, patched: str, output: str) -> None:
         "original": str(original),
         "patched": str(patched),
         "passed": passed,
+        "injection_record_missing": injection_record_missing,
         "changed_calls": [
             {
                 "addr": hex(a),
@@ -626,6 +756,7 @@ def verify(original: str, patched: str, output: str) -> None:
         ],
         "byte_diff_ranges": [[hex(s), hex(e)] for s, e in diff],
         "detours": detours,
+        "injections": injections,
         "checks": checks,
     }
 
@@ -638,6 +769,11 @@ def verify(original: str, patched: str, output: str) -> None:
         click.echo(f"    [{mark}] {c['check']}: {c['detail']}")
     click.echo(f"    变更 call: {len(changed_calls)} 处, 差异区间: {len(diff)} 个")
     click.echo(f"[✓] 验证报告: {output}")
+    if injection_record_missing:
+        click.echo(
+            f"[!] 提示: 未找到 {detour_json.name}，注入记录无法登记，wrapper 三项断言未实际校验"
+            "（见上方 stderr 警告；若该补丁用了 --guard/--detour，请带上同名 json 再验证）"
+        )
 
     if not passed:
         sys.exit(1)
@@ -688,6 +824,101 @@ def _suggest_fix(old: str, new: str) -> str:
             "改用 scanf_s 或手动限制字段宽度 (scanf(\"%19s\", buf))",
     }
     return fixes.get((old, new), f"建议使用 {new}() 替代 {old}()")
+
+
+# ── --guard 辅助 ───────────────────────────────────────────────
+
+def _parse_capacities(items: tuple[str, ...]) -> dict[int, int]:
+    """把 --capacity 的 'addr=cap' 列表解析成 {addr_int: cap_int}。地址按十六进制。"""
+    manual: dict[int, int] = {}
+    for item in items or ():
+        if "=" not in item:
+            click.echo(f"[!] --capacity 格式应为 addr=cap，收到 {item!r}", err=True)
+            sys.exit(1)
+        a, c = item.split("=", 1)
+        try:
+            a2 = a[2:] if a.lower().startswith("0x") else a
+            addr = int(a2, 16)
+            cap = int(c, 0)
+        except ValueError:
+            click.echo(f"[!] 无法解析 --capacity {item!r}", err=True)
+            sys.exit(1)
+        if cap < 1:
+            click.echo(f"[!] capacity 必须 ≥1：{item!r}", err=True)
+            sys.exit(1)
+        manual[addr] = cap
+    return manual
+
+
+def _do_guard_patch(
+    elf: str,
+    info: ElfInfo,
+    result,
+    pltmap,
+    out: str,
+    dry_run: bool,
+    capacity_items: tuple[str, ...],
+) -> None:
+    """执行 --guard：注入有界拷贝 wrapper 并改写 call；失败显式报错不降级。"""
+    manual = _parse_capacities(capacity_items)
+    try:
+        gr = apply_guard_patch(elf, info, result.call_sites, pltmap, manual)
+    except WrapperError as e:
+        click.echo(f"[!] wrapper 生成自检失败: {e}", err=True)
+        sys.exit(1)
+    except InsufficientSpaceError as e:
+        click.echo(f"[!] --guard 注入失败: {e}", err=True)
+        click.echo("    该文件没有足够的已加载可执行空隙；--guard 不扩段、不改文件大小。", err=True)
+        click.echo("    提示: 先跑 `dilipa space` 看可用空隙；容量确认后也可用 --capacity 指定。", err=True)
+        sys.exit(1)
+
+    for r in gr.rejections:
+        click.echo(f"[i] 拒绝 {r.func} @ {hex(r.address)}: 容量不可确认 ({r.reason})", err=True)
+    if not gr.injections:
+        click.echo("[!] 没有可注入的 strcpy 调用点（容量均不可确认，或文件里没有 strcpy）", err=True)
+        sys.exit(1)
+
+    click.echo(f"[*] 将注入 {len(gr.injections)} 个有界拷贝 wrapper（等长改写 call rel32）:")
+    for inj, rw in zip(gr.injections, gr.rewrites):
+        nb = len(bytes.fromhex(inj.bytes_hex))
+        click.echo(
+            f"    {rw['addr']}: strcpy → {inj.func_name}  容量={inj.capacity}({inj.source})"
+            f"  wrapper @ {hex(inj.vaddr)} ({nb} 字节, 已 capstone 自检)"
+        )
+
+    if dry_run:
+        click.echo("[dry-run] 不写盘, 结束")
+        return
+
+    out_path = Path(out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(gr.patched)
+
+    out_json = out_path.with_suffix(".json")
+    report = _header(info)
+    report["cmd"] = "patch"
+    report["output"] = str(out_path)
+    report["strategy"] = "guard_inject_bounded_copy"
+    report["injections"] = [i.as_dict() for i in gr.injections]
+    report["rejections"] = [r.as_dict() for r in gr.rejections]
+    report["changes"] = gr.rewrites
+    report["applied"] = [
+        {
+            "addr": hex(a.addr),
+            "file_offset": hex(a.file_offset),
+            "old_bytes": a.old_bytes.hex(),
+            "new_bytes": a.new_bytes.hex(),
+            "old_target": hex(a.old_target),
+            "new_target": hex(a.new_target),
+        }
+        for a in gr.applied
+    ]
+    with open(out_json, "w", encoding="utf-8") as f:
+        json.dump(report, f, indent=2, ensure_ascii=False)
+
+    click.echo(f"[✓] 已写出补丁二进制: {out_path}")
+    click.echo(f"[✓] 变更记录 JSON: {out_json}")
+    click.echo("    下一步: dilipa verify 原文件 补丁文件  (差分验证, 含 wrapper 三项断言)")
 
 
 if __name__ == "__main__":

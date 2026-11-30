@@ -10,7 +10,8 @@
 | `dilipa lift <elf>`    | 反汇编 .text 段 + 伪 C + 修改建议 | `ast-diff.json` |
 | `dilipa patch <elf> --replace strcpy:strncpy` | 等长改写 `call rel32`, 重定向到安全函数的 PLT stub | `patched.elf` + `patched.json` |
 | `dilipa patch ... --detour` | 目标函数没有 PLT stub 时 (如 `-fno-plt` 编译), 在已加载空隙注入 `jmp [rip+GOT]` 跳板 | 同上, `patched.json` 多 `detours` 字段 |
-| `dilipa verify <原文件> <补丁文件>` | 差分验证: 指令数/字节差异/危险调用变化 (自动识别 `--detour` 注入的跳板) | `verify-report.json` |
+| `dilipa patch <elf> --guard` | 注入有界拷贝 wrapper, 按栈缓冲区容量**截断** `strcpy` 超长输入 (容量不可确认即**拒绝**, 不降级、不改文件大小) | 同上, `patched.json` 多 `injections` 字段 |
+| `dilipa verify <原文件> <补丁文件>` | 差分验证: 指令数/字节差异/危险调用变化 (自动识别 `--detour` 跳板与 `--guard` wrapper, 含 3 项 wrapper 断言) | `verify-report.json` |
 | `dilipa space <elf>` | 列出可注入代码的已加载空隙 (code cave) —— `--detour` 的前置检查 | 终端清单, 可选 JSON |
 
 ## 快速开始
@@ -89,6 +90,38 @@ dilipa verify samples/detour-fno-plt.elf samples/detour-patched.elf
 
 期望结果: 注入 `jmp qword ptr [rip+0x1e2]` 一条 6 字节跳板, 两处 `call scanf`
 改写为指向跳板, 文件大小 1008 → 1008 不变, verify 七项全 PASS.
+
+### `--guard` 的可复现验证
+
+`--guard` 不换函数名, 而是在已加载 RE 空隙注入一个 **43 字节、零外部调用**的有界拷贝
+wrapper, 把 `call strcpy@plt` 改指它。语义 = `strncpy(dst, src, CAP-1); dst[CAP-1]=0`。
+容量以 `mov ecx, imm32` 固化为立即数; wrapper 内无任何 `call` → 无栈对齐问题, 只改
+rdx/rcx/r8 三个 caller-saved 寄存器 (原 strcpy 也破坏它们), rdi/rsi 只读不改。
+
+```bash
+python scripts/make_guard_elf.py samples/guard-target.elf   # lea rax,[rbp-0x40]; mov rdi,rax; call strcpy
+dilipa analyze samples/guard-target.elf                     # strcpy capacity=64 risk=high
+dilipa space samples/guard-target.elf                       # 128+ 字节可执行空隙
+dilipa patch samples/guard-target.elf --guard --out samples/guard-patched.elf
+dilipa verify samples/guard-target.elf samples/guard-patched.elf   # 全 PASS(含 3 项 wrapper 断言)
+```
+
+容量来源与失败策略 (**绝不降级**):
+- 容量静态可确认 (`lea reg,[rbp-X]` 直接或经 `mov rdi,reg` 中转, 且 `X<=frame_size`)
+  → 自动注入, 报告 `source=heuristic`;
+- 容量不可确认 (dst 非栈 / 追踪断链 / `X>frame_size`) → **拒绝该点**并输出结构化
+  `reason` (`dst-not-stack` / `capacity-unknown` / `capacity-inconsistent`), 其余照补;
+- 用户可用 `--capacity 0x100f=64` 手动覆盖 (`source=manual`);
+- 空隙不足 (如 `test-minimal.elf` 仅 7 字节) → **明确报 `InsufficientSpaceError` 并非 0 退出**,
+  不扩大段、不改文件大小。
+
+`--guard` 本期仅支持 `strcpy` (`strcat`/`sprintf` 因可变参数/语义不同不在范围内); 不放心的
+调用点仍可用 `--replace`, 但它**只改 call 目标、不补长度检查** (CLI 会明确警告).
+
+测试 (venv 未装 pytest, 用内置 runner):
+```bash
+dilipa/.venv/Scripts/python.exe tests/run_all.py   # wrapper 编码 + Unicorn 语义 + e2e 链路, 全绿
+```
 
 ## 算法来源
 

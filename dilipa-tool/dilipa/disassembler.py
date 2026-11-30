@@ -29,6 +29,7 @@ from capstone import (
 
 from .danger_funcs import DANGER_NAMES, safe_replace, cwe_of
 from .pltmap import PltMap
+from .stackframe import analyze_frames
 
 
 class UnsupportedArchError(RuntimeError):
@@ -66,6 +67,9 @@ class CallSite:
     frame_size: Optional[int] = None    # 所在函数的栈帧大小
     stack_capacity: Optional[int] = None  # 第一参数指向的栈缓冲区容量
     risk_level: str = "none"            # none / medium / high
+    capacity_source: Optional[str] = None   # 'heuristic'（静态分析）/ 'manual'（--capacity 覆盖）
+    capacity_confident: bool = False        # 容量是否可静态确认（--guard 用它决定能否注入）
+    capacity_reason: Optional[str] = None   # 不可确认时的原因: dst-not-stack / capacity-unknown / capacity-inconsistent
 
 
 @dataclass
@@ -128,6 +132,9 @@ def disassemble(
     md = _make_cs(arch, bits, endian)
     result = DisasmResult(arch=arch, bits=bits)
 
+    # 寄存器追踪的容量分析（x86 才有内容; 其它架构返回空 dict, 走下面的 SP 相对启发式）
+    frame_facts = analyze_frames(code, base, arch, bits, endian)
+
     frame_size: Optional[int] = None
     buf_capacity: Optional[int] = None
 
@@ -180,6 +187,17 @@ def disassemble(
         if func_name is None:
             continue  # 间接调用 / 未解析目标, 不纳入危险调用列表
 
+        # 寄存器追踪结果覆盖运行期 buf_capacity（x86 才有 fact；非 x86 为 None）
+        fact = frame_facts.get(insn.address)
+        cap_source: Optional[str] = None
+        cap_confident = False
+        cap_reason: Optional[str] = None
+        if fact is not None:
+            buf_capacity = fact.capacity
+            cap_source = fact.source
+            cap_confident = fact.confident
+            cap_reason = fact.reason
+
         danger = func_name in DANGER_NAMES
         risk = "none"
         if danger and func_name in STACK_UNSAFE:
@@ -198,6 +216,9 @@ def disassemble(
                 frame_size=frame_size,
                 stack_capacity=buf_capacity,
                 risk_level=risk,
+                capacity_source=cap_source,
+                capacity_confident=cap_confident,
+                capacity_reason=cap_reason,
             )
         )
 
@@ -289,6 +310,9 @@ def call_sites_to_dicts(sites: Iterable[CallSite]) -> list[dict]:
             "frame_size": s.frame_size,
             "stack_capacity": s.stack_capacity,
             "risk_level": s.risk_level,
+            "capacity_source": s.capacity_source,
+            "capacity_confident": s.capacity_confident,
+            "capacity_reason": s.capacity_reason,
         }
         for s in sites
     ]
