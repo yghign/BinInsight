@@ -13,6 +13,7 @@
 | `dilipa patch <elf> --guard` | 注入有界拷贝 wrapper, 按栈缓冲区容量**截断** `strcpy` 超长输入 (容量不可确认即**拒绝**, 不降级、不改文件大小) | 同上, `patched.json` 多 `injections` 字段 |
 | `dilipa verify <原文件> <补丁文件>` | 差分验证: 指令数/字节差异/危险调用变化 (自动识别 `--detour` 跳板与 `--guard` wrapper, 含 3 项 wrapper 断言) | `verify-report.json` |
 | `dilipa space <elf>` | 列出可注入代码的已加载空隙 (code cave) —— `--detour` 的前置检查 | 终端清单, 可选 JSON |
+| `dilipa audit <elf>` | 只读加固体检: PIE/NX/RELRO/Canary + 危险函数 FORTIFY 覆盖 (裸 vs `*_chk`), **不写盘** | 终端摘要, 可选 JSON |
 
 ## 快速开始
 
@@ -122,6 +123,22 @@ dilipa verify samples/guard-target.elf samples/guard-patched.elf   # 全 PASS(�
 ```bash
 dilipa/.venv/Scripts/python.exe tests/run_all.py   # wrapper 编码 + Unicorn 语义 + e2e 链路, 全绿
 ```
+
+### `dilipa audit` 加固体检（只读）
+
+不同于 `--guard` / `--replace`（都会产出补丁文件），`audit` **只读评估、不写盘**，回答两个问题：
+
+1. **基础加固**：PIE（`ET_DYN`）、NX（`PT_GNU_STACK` 是否可执行）、RELRO（`PT_GNU_RELRO` + `DT_BIND_NOW`/`DF_BIND_NOW` → full，否则 partial）、Stack Canary（符号含 `__stack_chk_fail`）。
+2. **FORTIFY 覆盖**：对 10 个可被 FORTIFY 加固的函数（strcpy/strcat/sprintf/vsprintf/snprintf/memcpy/memmove/memset/printf/readlink），统计「裸调用」与「`*_chk` 加固调用」的数量与覆盖率；结论里的「危险拷贝调用」只数 strcpy/strcat/sprintf/vsprintf（与工具 `DANGER_NAMES` 口径一致，不把 587 处 `printf` 也算成危险）。
+
+```bash
+dilipa audit path/to/binary            # 终端摘要
+dilipa audit path/to/binary -o audit.json
+```
+
+典型对比（musl vs glibc）：Alpine coreutils（musl，`-fno-plt`）FORTIFY 未启用、55 处危险拷贝全裸；
+glibc 的 `ls` 则 strcpy/sprintf 全部走 `__strcpy_chk`/`__sprintf_chk`、危险拷贝裸调用为 0。
+（audit 会就地解码 `.plt.sec` 的 `endbr64; bnd jmp [rip+got]` thunk，否则 glibc 的 `_chk` 调用会漏计。）
 
 ## 算法来源
 

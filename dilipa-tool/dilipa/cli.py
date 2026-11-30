@@ -508,6 +508,61 @@ def space(elf: str, output: str | None) -> None:
         click.echo(f"[✓] 空隙清单: {output}")
 
 
+# ── audit ────────────────────────────────────────────────────
+
+@main.command(help="加固体检（只读）：PIE/NX/RELRO/Canary + FORTIFY 覆盖；不写二进制、不写盘")
+@click.argument("elf", type=click.Path(exists=True))
+@click.option(
+    "--output", "-o",
+    type=click.Path(),
+    default=None,
+    help="可选：把体检报告写成 JSON",
+)
+def audit(elf: str, output: str | None) -> None:
+    """只读评估: 基础加固 + 危险函数的 FORTIFY 覆盖（裸 vs *_chk）. 与 --guard/--replace 不同, 本命令不产出补丁."""
+    from .audit import audit as run_audit
+
+    try:
+        rep = run_audit(elf)
+    except Exception as e:  # noqa: BLE001
+        click.echo(f"[!] audit 失败: {e}", err=True)
+        sys.exit(1)
+
+    h = rep["hardening"]
+    f = rep["fortify"]
+
+    def _yn(ok: bool) -> str:
+        return "✓ 是" if ok else "✗ 否"
+
+    click.echo(f"[*] {Path(elf).name}   架构 {rep['arch']}/{rep['bits']}位")
+    click.echo("── 基础加固 ──")
+    click.echo(f"    PIE     {_yn(h['pie'])}")
+    click.echo(f"    NX      {_yn(h['nx'])}")
+    click.echo(f"    RELRO   {'✓ ' + h['relro'] if h['relro'] != 'none' else '✗ none'}")
+    click.echo(f"    Canary  {_yn(h['canary'])}")
+
+    click.echo("── FORTIFY 覆盖 ──")
+    if not f["enabled"]:
+        click.echo("    未启用（符号里没有任何 *_chk）")
+    if not f["functions"]:
+        click.echo("    （未发现这些危险函数的调用）")
+    else:
+        click.echo(f"    {'裸函数':<9}{'加固版':<16}{'裸':>4}{'加固':>5}{'覆盖率':>8}")
+        for bare, st in f["functions"].items():
+            cov = "-" if st["coverage"] is None else f"{st['coverage'] * 100:.0f}%"
+            click.echo(f"    {bare:<9}{st['checked_name']:<16}{st['bare']:>4}{st['checked']:>5}{cov:>8}")
+            if st["bare_addresses"]:
+                click.echo(f"        裸调用地址: {', '.join(st['bare_addresses'])}")
+
+    click.echo("── 结论 ──")
+    click.echo(f"    {rep['conclusion']}")
+
+    if output:
+        with open(output, "w", encoding="utf-8") as fjson:
+            json.dump(rep, fjson, indent=2, ensure_ascii=False)
+        click.echo(f"[✓] 体检报告: {output}")
+
+
 # ── verify ───────────────────────────────────────────────────
 
 @main.command(help="差分验证补丁: 指令数不变 / 字节差异只出现在 call 操作数 / 危险调用按改写数下降")
