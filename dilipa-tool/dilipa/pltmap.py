@@ -101,6 +101,34 @@ def build_plt_map(path: str | Path) -> PltMap:
 # ── 主路径: pwntools ──────────────────────────────────────────
 
 
+def _read_alloc_bytes(path: Path, addr: int, n: int) -> bytes:
+    """按虚拟地址从已加载段/节读取 n 字节（用于判断 endbr64 前缀）。
+
+    优先 PT_LOAD 段，其次 SHF_ALLOC 节；读不到返回空字节。不用 pwntools 的 elf.read，
+    因为无程序头的 fixture 上 elf.read 会失败，而按节偏移一律可读。
+    """
+    try:
+        from elftools.elf.elffile import ELFFile
+        from elftools.elf.constants import SH_FLAGS
+        with path.open("rb") as f:
+            elf = ELFFile(f)
+            for seg in elf.iter_segments():
+                if seg["p_type"] == "PT_LOAD":
+                    va, sz, off = int(seg["p_vaddr"]), int(seg["p_filesz"]), int(seg["p_offset"])
+                    if va <= addr < va + sz:
+                        f.seek(off + (addr - va))
+                        return f.read(n)
+            for sec in elf.iter_sections():
+                if sec["sh_flags"] & SH_FLAGS.SHF_ALLOC:
+                    va, sz, off = int(sec["sh_addr"]), int(sec["sh_size"]), int(sec["sh_offset"])
+                    if va <= addr < va + sz:
+                        f.seek(off + (addr - va))
+                        return f.read(n)
+    except Exception:
+        pass
+    return b""
+
+
 def _build_by_pwntools(path: Path) -> PltMap:
     """用 pwnlib.elf.ELF 一次性拿到 plt / got / functions."""
     from pwnlib.elf.elf import ELF  # 延迟导入: 没装时抛 ImportError 由上层接住
@@ -113,6 +141,13 @@ def _build_by_pwntools(path: Path) -> PltMap:
         addr = int(addr)
         pm.name_to_stub[name] = addr
         pm.stub_to_name.setdefault(addr, name)
+        # CET: 现代 glibc 的 .plt.sec 条目是 `endbr64; jmp [rip+got]`; pwntools 记录的是
+        # jmp 地址(entry+4), 而 call 实际跳到 entry 起点(entry, 先跑 endbr64)。
+        # 若 jmp 前 4 字节确为 endbr64(f3 0f 1e fa), 把 entry 起点也登记成同名函数。
+        if addr >= 4:
+            pre = _read_alloc_bytes(path, addr - 4, 4)
+            if pre == b"\xf3\x0f\x1e\xfa":
+                pm.stub_to_name.setdefault(addr - 4, name)
 
     # 2) GOT 槽位 ↔ 函数名 (detour 造跳板时用)
     for name, addr in (elf.got or {}).items():
@@ -236,18 +271,31 @@ def _build_by_pyelftools(path: Path) -> PltMap:
                 continue
             pm.plt_ranges.append((start, start + size))
 
-            # ELF64 x86-64 的 stub 形态: ff 25 disp32  (jmp qword ptr [rip+disp32])
-            for off in range(0, size - 5, entsize):
-                if data[off] != 0xFF or data[off + 1] != 0x25:
+            # ELF64 x86-64 stub: `ff 25 disp32`(jmp qword ptr [rip+disp32]), 但 CET 的
+            # .plt.sec 前面还有 endbr64: `f3 0f 1e fa; [f2] ff 25 disp32`. 故在**每个 entry
+            # 内搜索** ff 25, 而不是只看 entry 起点; 命中后:
+            #   jmp 起点 = entry_start + hit; RIP 基准 = jmp 起点 + 6; got = 基准 + disp.
+            for base in range(0, size - 5, entsize):
+                entry_start = start + base
+                window = data[base: base + entsize]
+                hit = -1
+                for k in range(0, len(window) - 5):
+                    if window[k] == 0xFF and window[k + 1] == 0x25:
+                        hit = k
+                        break
+                if hit < 0:
                     continue
-                disp = struct.unpack_from("<i", data, off + 2)[0]
-                got_addr = start + off + 6 + disp
+                disp = struct.unpack_from("<i", window, hit + 2)[0]
+                got_addr = entry_start + hit + 6 + disp
                 name = got_to_name.get(got_addr)
                 if not name:
-                    continue
-                stub_addr = start + off
-                pm.stub_to_name[stub_addr] = name
-                pm.name_to_stub.setdefault(name, stub_addr)
+                    continue        # .plt[0] 的 resolver 槽(ff 35/ff 25 指向 .got.plt+16)无重定位名, 自然跳过
+                jmp_addr = entry_start + hit
+                pm.stub_to_name[jmp_addr] = name
+                pm.name_to_stub.setdefault(name, jmp_addr)
+                # CET: jmp 前 4 字节是 endbr64 → entry 起点(call 实际落点)也登记
+                if hit >= 4 and window[hit - 4: hit] == b"\xf3\x0f\x1e\xfa":
+                    pm.stub_to_name.setdefault(entry_start, name)
 
         # 3) 静态链接兜底: .symtab/.dynsym 里的函数符号 (st_value != 0)
         #    ESP32 ROM / 静态链接程序没有 PLT, call 直接指向函数地址
