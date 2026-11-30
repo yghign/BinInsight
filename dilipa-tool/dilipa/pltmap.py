@@ -188,6 +188,41 @@ def _build_by_pyelftools(path: Path) -> PltMap:
                     pm.name_to_got[name] = got_addr
                     pm.got_to_name.setdefault(got_addr, name)
 
+        # 1b) -fno-plt 风格的 .rela.dyn / .rel.dyn: R_X86_64_GLOB_DAT(6) → GOT 槽↔函数名
+        #     Alpine/musl 的 coreutils 没有 .plt, 库函数全走 `call qword ptr [rip+disp]`
+        #     直接读 GOT; 这些 GOT 槽来自 .rela.dyn 的 GLOB_DAT 重定位, 必须在此登记,
+        #     否则没装 pwntools 的机器在 -fno-plt 二进制上会完全失效.
+        for sec in elf.iter_sections():
+            if sec["sh_type"] not in ("SHT_RELA", "SHT_REL"):
+                continue
+            if not sec.name.startswith((".rela.dyn", ".rel.dyn")):
+                continue
+            try:
+                symtab = elf.get_section(int(sec["sh_link"]))
+            except (KeyError, TypeError, ValueError):
+                symtab = None
+            if symtab is None:
+                continue
+            for rel in sec.iter_relocations():
+                try:
+                    rtype = int(rel["r_info_type"])
+                    sym_idx = int(rel["r_info_sym"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if rtype != 6 or sym_idx == 0:      # R_X86_64_GLOB_DAT
+                    continue
+                try:
+                    sym = symtab.get_symbol(sym_idx)
+                except Exception:
+                    continue
+                name = sym.name
+                if not name:
+                    continue
+                got_addr = int(rel["r_offset"])
+                got_to_name[got_addr] = name
+                pm.name_to_got.setdefault(name, got_addr)
+                pm.got_to_name.setdefault(got_addr, name)
+
         # 2) PLT stub → 它读取的 GOT 槽位 → 函数名
         for sec_name in (".plt.sec", ".plt", ".plt.got"):
             sec = elf.get_section_by_name(sec_name)

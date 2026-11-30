@@ -53,6 +53,9 @@ _BUF_SP_RE = re.compile(r"^(a0|x0|r0),\s*(?:r|e)?sp(?:,\s*(?:#)?0x([0-9a-fA-F]+)
 _CALL_MNEMONICS = {"call", "bl", "blx", "jal", "c.jal"}
 _IMM_RE = re.compile(r"(-?)\s*#?(0x[0-9a-fA-F]+)")
 _DEC_IMM_RE = re.compile(r"^(-?)(\d+)$")
+# x86-64 -fno-plt 的间接调用: `call qword ptr [rip + 0x1234]` / `[rip - 0x10]`
+# 只认 RIP 相对这一种静态可解析形态; `call rax` / `call qword ptr [rax]` 无静态目标, 仍排除
+_RIP_CALL_RE = re.compile(r"^qword ptr \[rip(?:\s*([+-])\s*0x([0-9a-fA-F]+))?\]$", re.IGNORECASE)
 
 
 @dataclass
@@ -183,7 +186,7 @@ def disassemble(
         if not _is_call(mnemonic, op_str):
             continue
 
-        target_addr, func_name, target_label = _parse_call(op_str, insn.address, arch, pltmap)
+        target_addr, func_name, target_label = _parse_call(op_str, insn.address, arch, pltmap, insn.size)
         if func_name is None:
             continue  # 间接调用 / 未解析目标, 不纳入危险调用列表
 
@@ -234,8 +237,12 @@ def _is_call(mnemonic: str, op_str: str) -> bool:
     if mnemonic.lower() not in _CALL_MNEMONICS:
         return False
     s = op_str.strip().lower()
-    if not s or "[" in s or "ptr" in s:
-        return False                      # 间接调用, 目标在寄存器/内存里
+    if not s:
+        return False
+    if _RIP_CALL_RE.match(s):
+        return True                       # x86-64 -fno-plt: call qword ptr [rip+disp] 有静态 GOT 目标
+    if "[" in s or "ptr" in s:
+        return False                      # 其余间接调用 (call rax / call [rax]) 无静态目标
     if s.startswith(("zero", "x0,", "xzr")):
         return False                      # jal zero / bl xzr 是跳转, 不建立返回地址
     if _IMM_RE.search(s):
@@ -249,6 +256,7 @@ def _parse_call(
     address: int,
     arch: str,
     pltmap: Optional[PltMap],
+    size: int = 0,
 ) -> tuple[Optional[int], Optional[str], Optional[str]]:
     """把调用操作数解成 (目标地址, 函数名, 展示标签).
 
@@ -257,11 +265,31 @@ def _parse_call(
       bl #0x1080           ← ARM / ARM64 (绝对地址)
       jal 0x20             ← RISC-V / MIPS
       call strcpy@plt      ← 符号化文本 (旧路径)
+      call qword ptr [rip+0x1234]  ← x86-64 -fno-plt (RIP 相对读 GOT)
 
     注意: capstone 的 RISC-V 后端输出的是相对偏移, 需加上当前指令地址;
-    ARM 与 MIPS 输出的是绝对地址.
+    ARM 与 MIPS 输出的是绝对地址. RIP 相对寻址的基准是 **下一条指令**:
+    got_addr = address + size + disp (size 为本条 call 指令长度, 通常 6).
     """
     s = op_str.strip()
+
+    # x86-64 -fno-plt: call qword ptr [rip + disp] → 查 GOT 名称
+    # 必须放在立即数解析之前: "[rip + 0x1234]" 里的 0x1234 是 disp, 不是调用目标.
+    mrip = _RIP_CALL_RE.match(s)
+    if mrip:
+        if pltmap is None:
+            return None, None, None
+        try:
+            disp = int(mrip.group(2), 16) if mrip.group(2) else 0
+        except ValueError:
+            return None, None, None
+        if mrip.group(1) == "-":
+            disp = -disp
+        got_addr = address + size + disp
+        name = pltmap.got_to_name.get(got_addr)
+        if name:
+            return got_addr, name, f"{name}@got"
+        return got_addr, None, None        # 地址可算但 GOT 无对应符号 → 跳过(不臆测)
 
     if "@plt" in s:
         name = s.replace("@plt", "").strip()
