@@ -529,12 +529,51 @@ class ElfEmulator:
         uc.mem_write(addr, self.blob[phoff:phoff + size])
         return addr, phnum, phent
 
+    # musl 作为独立 .so 被手动装载时, 其内部有一处收尾函数会解引用一个 .bss 里的
+    # NULL 全局指针(期望动态链接器已设好). 我们找到那条指令并手动让寄存器为 0,
+    # 让它走 NULL 处理路径, 从而跑通完整的 __libc_start_main 初始化.
+    # 字节模式: mov rbx, qword ptr [r14]  →  test rbx, rbx  →  jne ...
+    # 在 x86-64 上固定编码为 49 8b 1e 48 85 db 75 xx (xx 是相对跳转偏移)
+    _MUSL_NULL_DEREF_PATTERN = bytes.fromhex("498b1e4885db")
+
+    def _find_musl_null_deref(self) -> Optional[int]:
+        """在 musl libc 的 .text 段里搜 NULL 解引用模式, 返回 Unicorn 绝对地址.
+
+        找不到返回 None (非 musl libc 或版本不匹配就跳过, 不影响初始化流程).
+        """
+        if self.libc is None or not self.libc_path:
+            return None
+        blob = Path(self.libc_path).read_bytes()
+        idx = blob.find(self._MUSL_NULL_DEREF_PATTERN)
+        if idx < 0:
+            return None
+        # 确定字节偏移对应的 vaddr
+        with open(self.libc_path, "rb") as f:
+            from elftools.elf.elffile import ELFFile
+            elf = ELFFile(f)
+            for seg in elf.iter_segments():
+                if seg.header.p_type != "PT_LOAD":
+                    continue
+                lo = int(seg.header.p_offset)
+                hi = lo + int(seg.header.p_filesz)
+                if lo <= idx < hi:
+                    vaddr = int(seg.header.p_vaddr) + (idx - lo)
+                    return self.libc.bias + vaddr
+        return None
+
     def _init_via_start_main(self, uc: Uc) -> str:
         """调真 libc 的 __libc_start_main 完成 TLS/stdio/init_array 初始化.
 
         做法: main 设成一个立即返回的 stub, 让 musl 把初始化跑完后自然走到
         exit_group 的 syscall, 在那里停住 —— 之后的 libc 全局状态就是「已初始化」.
         返回值写入 self.libc_init, 同时进报告, 便于甄别结论来自哪种初始化程度.
+
+        musl 特有的 null-deref patch:
+          musl 没有 .init_array, 初始化全在 __libc_start_main 内部. 但它有一处
+          收尾函数会解引用一个 .bss 里的全局指针 —— 这个指针在真实 Linux 上由
+          ld.so 设好(指向一个有效的 arena/atexit 列表), 但我们手动装载时它是 0.
+          我们搜索那条 mov rbx, [r14]; test rbx, rbx 模式, hook 住前者手动让 rbx=0,
+          让代码自然走 NULL 处理路径, 既不伪造数据也不跳过任何逻辑分支.
         """
         start_main = self.libc_symbols.get("__libc_start_main")
         if not start_main:
@@ -579,6 +618,9 @@ class ElfEmulator:
                          (UC_X86_REG_R8, 0), (UC_X86_REG_R9, 0)):
             uc.reg_write(reg, val)
 
+        # musl null-deref patch: 搜索并 hook 那条会解引用 NULL 的指令
+        musl_patch_addr = self._find_musl_null_deref()
+
         self._init_stop = ""
         stopped = {"at": ""}
 
@@ -594,6 +636,16 @@ class ElfEmulator:
                                             uc_.reg_read(UC_X86_REG_RDX)))
                 except UcError:
                     pass
+
+            # musl null-deref patch: 拦截那条解引用指令, 手动让 rbx=0
+            if musl_patch_addr and address == musl_patch_addr:
+                try:
+                    uc_.reg_write(UC_X86_REG_RBX, 0)
+                    uc_.reg_write(UC_X86_REG_RIP, address + size)
+                except UcError:
+                    pass
+                return
+
             # 执行到 main 的第一条指令 = 初始化(TLS/stdio/init_array)已全部完成。
             # 在这里停, 不必再跑 main 之后的 exit/flush 路径(那条路会碰 NULL 指针)。
             if address == STUB_BASE:
