@@ -60,6 +60,18 @@ python -m dilipa prove coreutils --at 0x1fbf4 --capacity 64 --input-len 200 --as
 限制: 仅 x86-64; 不跑 ld.so (重定位自己做); 导入函数白名单见
 [emulate.py](dilipa/emulate.py) 顶部常量.
 
+### 怎么拿到可测的真实二进制
+
+不需要自己编译, 一条命令从 Alpine 官方源取(含配套 musl libc):
+
+```bash
+python scripts/get_samples.py                 # 默认 coreutils + musl
+# 产出 samples/real/coreutils_coreutils 与 libc.musl-x86_64.so.1
+```
+
+coreutils 是 musl + PIE + `-fno-plt` 的多调用二进制, 正好覆盖最难的那类形态。
+版本号变了导致 404 时, 脚本会提示去 `<镜像目录>` 里找当前版本。
+
 ### 装载真实 libc（根治库函数覆盖度）
 
 白名单终究有限。加 `--libc` 把**真 musl libc** 一起装进 Unicorn, 让 `strcpy`/`sprintf`/
@@ -73,7 +85,15 @@ python -m dilipa prove guard-target.elf --input-len 200 --libc libc.musl-x86_64.
 实现见 [loader.py](dilipa/loader.py): 多对象装载、按 `主程序 → libc` 顺序查符号、
 `RELATIVE`/`GLOB_DAT`/`JUMP_SLOT` 重定位。选 musl 而非 glibc 是因为 glibc 的 `libc.so`
 依赖 `ld.so` 的 `_rtld_global`, 单独装载会崩; musl 的 ldso 就是 libc.so 自身。
-不跑 `__libc_start_main`, 不初始化 libc 全局状态; 报告里带 `real_libc` 字段供甄别。
+**初始化程度**: 默认只建最小全局状态(TLS 里的 pthread 自指针 + `environ` + errno 槽),
+足以让 `getenv`/`strncpy`/`snprintf` 这类纯计算函数正常工作。
+加 `--init-libc` 会额外尝试调真 `__libc_start_main` 完成 TLS/stdio/init_array 初始化,
+跑到 `main` 入口即停。**该路径目前是实验性的**: 实测在 Alpine coreutils 上会在
+musl 初始化后的退出/收尾路径上触碰空指针, 此时自动退回最小初始化, 并在报告的
+`libc_init` 字段如实标为 `failed:*` —— 不影响 `vulnerable/safe` 的判定, 也不会伪装成功。
+
+不跑 `__libc_start_main` 时, 报告里的 `real_libc` 只表示「已装载并重定位」,
+不等于「已完成 libc 初始化」; 两者用 `libc_init` 字段区分。
 
 两个装载细节容易踩坑, 已处理:
 - **`.relr.dyn`(SHT_RELR)**: Alpine 和新版 GNU ld 默认开 `--pack-relative-relocs`,

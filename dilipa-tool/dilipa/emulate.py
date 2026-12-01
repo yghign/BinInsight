@@ -43,9 +43,10 @@ try:                                   # 不同版本常量位置略有差异
 except ImportError:                    # pragma: no cover
     UC_ERR_FETCH_UNMAPPED = 8
 from unicorn.x86_const import (
-    UC_X86_REG_FS_BASE, UC_X86_REG_RAX, UC_X86_REG_RBP, UC_X86_REG_RCX,
+    UC_X86_REG_FS_BASE, UC_X86_REG_RAX, UC_X86_REG_RBP, UC_X86_REG_RBX,
+    UC_X86_REG_RCX, UC_X86_REG_R14,
     UC_X86_REG_RDI, UC_X86_REG_RDX, UC_X86_REG_RIP, UC_X86_REG_RSI,
-    UC_X86_REG_RSP,
+    UC_X86_REG_RSP, UC_X86_REG_R8, UC_X86_REG_R9,
 )
 
 PAGE = 0x1000
@@ -60,6 +61,8 @@ TLS_BASE = 0x3FE00000          # 供 fs:0x28 取栈金丝雀
 HEAP_BASE = 0x5FF10000         # malloc 凹 bump 分配区
 HEAP_SIZE = 0x100000
 LIBC_BIAS = 0x20000000         # 真 libc 的装载基址 (与主程序 PIE_BIAS 不重叠)
+ARGS_BASE = 0x5FF02000         # argc/argv/envp/auxv 布置区
+STUB_BASE = 0x5FF03000         # main stub (xor eax,eax; ret)
 PIE_BIAS = 0x10000000          # ET_DYN 的装载基址
 
 SENTINEL_CANARY = 0x1122334455667788
@@ -115,6 +118,7 @@ class RunResult:
     approximated: bool = False
     assumed_imports: tuple = ()
     real_libc: Optional[str] = None
+    libc_init: str = "none"
     call_regs: Optional[dict] = None
 
     def as_dict(self) -> dict:
@@ -136,6 +140,7 @@ class RunResult:
             "approximated": self.approximated,
             "assumed_imports": list(self.assumed_imports),
             "real_libc": self.real_libc,
+            "libc_init": self.libc_init,
             "call_regs": self.call_regs,
         }
 
@@ -154,7 +159,7 @@ class ElfEmulator:
 
     def __init__(self, path: str | Path, input_bytes: bytes, capacity: Optional[int] = None,
                  max_insns: int = 200000, assume_noop: bool = False,
-                 libc_path: Optional[str] = None):
+                 libc_path: Optional[str] = None, init_libc: bool = False):
         self.path = Path(path)
         self.blob = self.path.read_bytes()
         self.input_bytes = input_bytes
@@ -162,6 +167,7 @@ class ElfEmulator:
         self.max_insns = max_insns
         self.assume_noop = assume_noop
         self.libc_path = libc_path
+        self.init_libc = init_libc      # 是否尝试完整 __libc_start_main 初始化
         self.libc = None                    # SharedObject | None
         self.libc_symbols: dict[str, int] = {}
         self.main_exports: dict[str, int] = {}
@@ -190,7 +196,11 @@ class ElfEmulator:
         with self.path.open("rb") as f:
             elf = ELFFile(f)
             self.e_type = str(elf.header.e_type)
+            self.e_entry = int(elf.header.e_entry)
         self.bias = PIE_BIAS if self.e_type == "ET_DYN" else 0
+        self.libc_init = "none"          # none / start_main / minimal:* / failed:*
+        self.libc_initialized = False
+        self.init_trace = None           # 置为 list 可记录初始化执行轨迹(调试用)
 
     # ── 镜像装载 ────────────────────────────────────────────────
 
@@ -298,8 +308,20 @@ class ElfEmulator:
         return out
 
     def _resolve_import(self, name: str) -> Optional[int]:
-        """动态链接查找顺序: 主程序定义优先(可抢占), 其次 libc."""
-        return self.main_exports.get(name) or self.libc_symbols.get(name)
+        """动态链接查找顺序: 主程序定义优先(可抢占), 其次 libc.
+
+        链接器提供的 init/fini 数组边界符号在「单独装载一个 .so」的场景下没有意义,
+        必须解析成 0 让遍历区间为空; 若给假桩(非零), __libc_start_init 会把它
+        当成真实数组去遍历, 直接跑飞.
+        """
+        if name in ("__init_array_start", "__init_array_end",
+                    "__fini_array_start", "__fini_array_end",
+                    "__preinit_array_start", "__preinit_array_end"):
+            return 0
+        addr = self.main_exports.get(name)
+        if addr is None:
+            addr = self.libc_symbols.get(name)
+        return addr
 
     def _load_libc(self, uc: Uc) -> None:
         from .loader import SharedObject, LoaderError
@@ -480,6 +502,140 @@ class ElfEmulator:
                 except UcError:
                     pass
 
+    # ── __libc_start_main 完整初始化 ─────────────────────────────
+
+    def _map_program_headers(self, uc: Uc) -> tuple[int, int, int]:
+        """把主程序头表按 bias 就位, 返回 (AT_PHDR, e_phnum, e_phentsize).
+
+        musl 的 __init_tls 会按 aux[AT_PHDR]/AT_PHNUM 遍历程序头找 PT_TLS,
+        且用 PT_PHDR.p_vaddr 反推装载基址 —— 所以必须放在 bias+e_phoff 这个
+        **真实位置**, 不能随便找块内存复制.
+        """
+        with self.path.open("rb") as f:
+            eh = ELFFile(f).header
+            phoff = int(eh["e_phoff"])
+            phnum = int(eh["e_phnum"])
+            phent = int(eh["e_phentsize"])
+        if not phoff or not phnum or not phent:
+            return 0, 0, 0
+        size = phnum * phent
+        addr = self.bias + phoff
+        lo = addr & ~(PAGE - 1)
+        hi = (addr + size + PAGE - 1) & ~(PAGE - 1)
+        try:
+            uc.mem_map(lo, hi - lo, UC_PROT_ALL)
+        except UcError:
+            pass                     # 已随首个 PT_LOAD 映射过
+        uc.mem_write(addr, self.blob[phoff:phoff + size])
+        return addr, phnum, phent
+
+    def _init_via_start_main(self, uc: Uc) -> str:
+        """调真 libc 的 __libc_start_main 完成 TLS/stdio/init_array 初始化.
+
+        做法: main 设成一个立即返回的 stub, 让 musl 把初始化跑完后自然走到
+        exit_group 的 syscall, 在那里停住 —— 之后的 libc 全局状态就是「已初始化」.
+        返回值写入 self.libc_init, 同时进报告, 便于甄别结论来自哪种初始化程度.
+        """
+        start_main = self.libc_symbols.get("__libc_start_main")
+        if not start_main:
+            return "minimal:no-start-main"
+        try:
+            uc.mem_map(ARGS_BASE, PAGE, UC_PROT_ALL)
+            uc.mem_map(STUB_BASE, PAGE, UC_PROT_ALL)
+        except UcError:
+            pass
+
+        argv0 = ARGS_BASE + 0x800
+        uc.mem_write(argv0, b"dilipa\x00")
+        envs = []
+        for i, item in enumerate((b"PATH=/bin:/usr/bin", b"LANG=C", b"LC_ALL=C")):
+            p = ARGS_BASE + 0x900 + i * 0x80
+            uc.mem_write(p, item + b"\x00")
+            envs.append(p)
+        rand_p = ARGS_BASE + 0xB00
+        uc.mem_write(rand_p, bytes(range(16)))
+
+        # argv[0]=argv0, NULL, 随后紧跟 envp —— musl 用 argv+argc+1 求 envp
+        argv = ARGS_BASE
+        uc.mem_write(argv, struct.pack("<QQ", argv0, 0))
+        envp = argv + 16
+        uc.mem_write(envp, b"".join(struct.pack("<Q", p) for p in envs)
+                     + struct.pack("<Q", 0))
+
+        phdr, phnum, phent = self._map_program_headers(uc)
+        auxv = envp + 8 * (len(envs) + 1)
+        entries = [(6, PAGE), (3, phdr), (4, phent), (5, phnum),
+                   (9, self.bias + self.e_entry), (25, rand_p),
+                   (11, 0), (12, 0), (13, 0), (14, 0), (23, 0), (0, 0)]
+        uc.mem_write(auxv, b"".join(
+            struct.pack("<QQ", t, v & 0xFFFFFFFFFFFFFFFF) for t, v in entries))
+
+        uc.mem_write(STUB_BASE, b"\x31\xc0\xc3")      # xor eax,eax; ret
+        rsp = STACK_BASE + STACK_SIZE - 0x100
+        uc.mem_write(rsp, struct.pack("<Q", TRAP_ADDR))
+        uc.reg_write(UC_X86_REG_RSP, rsp)
+        for reg, val in ((UC_X86_REG_RDI, STUB_BASE), (UC_X86_REG_RSI, 1),
+                         (UC_X86_REG_RDX, argv), (UC_X86_REG_RCX, 0),
+                         (UC_X86_REG_R8, 0), (UC_X86_REG_R9, 0)):
+            uc.reg_write(reg, val)
+
+        self._init_stop = ""
+        stopped = {"at": ""}
+
+        last = {"pc": 0}
+
+        def _hook(uc_, address, size, _ud):
+            last["pc"] = address
+            if self.init_trace is not None and len(self.init_trace) < 400:
+                try:
+                    self.init_trace.append((hex(address),
+                                            uc_.reg_read(UC_X86_REG_R14),
+                                            uc_.reg_read(UC_X86_REG_RBX),
+                                            uc_.reg_read(UC_X86_REG_RDX)))
+                except UcError:
+                    pass
+            # 执行到 main 的第一条指令 = 初始化(TLS/stdio/init_array)已全部完成。
+            # 在这里停, 不必再跑 main 之后的 exit/flush 路径(那条路会碰 NULL 指针)。
+            if address == STUB_BASE:
+                stopped["at"] = "main-entry"
+                uc_.emu_stop()
+                return
+            try:
+                op = uc_.mem_read(address, 2)
+            except UcError:
+                return
+            if op == b"\x0f\x05":                 # syscall: exit_group / write ...
+                stopped["at"] = f"syscall@{hex(address)}"
+                uc_.emu_stop()
+
+        def _bad_read(uc_, _acc, address, size, _v, _ud):
+            stopped["at"] = f"read:{hex(address)}@{hex(uc_.reg_read(UC_X86_REG_RIP))}"
+            uc_.emu_stop()
+
+        def _bad_write(uc_, _acc, address, size, _v, _ud):
+            stopped["at"] = f"write:{hex(address)}@{hex(uc_.reg_read(UC_X86_REG_RIP))}"
+            uc_.emu_stop()
+
+        h1 = uc.hook_add(UC_HOOK_CODE, _hook)
+        h2 = uc.hook_add(UC_HOOK_MEM_READ_UNMAPPED, _bad_read)
+        h3 = uc.hook_add(UC_HOOK_MEM_WRITE_UNMAPPED, _bad_write)
+        try:
+            uc.emu_start(start_main, TRAP_ADDR, count=2_000_000)
+        except UcError as e:
+            stopped["at"] = f"fault:{e.errno}@last={hex(last['pc'])}"
+        finally:
+            for h in (h1, h2, h3):
+                uc.hook_del(h)
+
+        if stopped["at"] == "main-entry":
+            self.libc_initialized = True
+            return "start_main"
+        if stopped["at"].startswith("syscall"):
+            # 走到 syscall 说明初始化阶段就退出了(通常是出错), 记为部分初始化
+            self.libc_initialized = True
+            return "start_main:exit"
+        return f"failed:{stopped['at'] or 'no-main'}"
+
     def _ret_from_import(self, uc: Uc) -> None:
         """导入函数是 call 进来的: 栈顶是返回地址, 弹栈返回."""
         rsp = uc.reg_read(UC_X86_REG_RSP)
@@ -494,19 +650,8 @@ class ElfEmulator:
 
     # ── 执行 ────────────────────────────────────────────────────
 
-    def run(self, entry: int, callsite: int, func_name: str,
-            intercept: Optional[bool] = None, input_reg: str = "rsi") -> RunResult:
-        """从 entry 跑到哨兵. entry / callsite 都是**未加 bias 的偏移**.
-
-        intercept 三态:
-          None  —— 自动: 装了真 libc 就让它跑真实代码, 否则用内置语义替换目标调用;
-          True  —— 强制在 callsite 用内置语义替换对该函数的调用;
-          False —— 强制让二进制自己执行(例如 call 已指向注入的 wrapper).
-        其余库函数调用: 真 libc 能解析就跑真代码, 否则走假桩 → 钩子接管.
-        """
-        uc = Uc(UC_ARCH_X86, UC_MODE_64)
-        self._uc = uc                              # 保留句柄, 便于事后检查内存/寄存器
-        self.call_regs: dict[str, int] = {}
+    def _prepare(self, uc: Uc) -> None:
+        """装载 + 重定位 + 保留区 + libc 初始化, run() 与 init_only() 共用."""
         self._load_image(uc)
         if self.libc_path:
             self.main_exports = self._main_defined_symbols()
@@ -515,12 +660,6 @@ class ElfEmulator:
         if self.libc is not None:
             # libc 自己的重定位: 查找顺序同样是 主程序 → libc
             self.libc.apply_relocations(uc, self._resolve_import, self._stub_for)
-
-        if intercept is None:
-            intercept = self.libc is None
-        # 真 libc 下的输出函数仍按无副作用处理(见 _STDIO_NOOP 说明)
-        self.nop_imports = {addr: name for name, addr in self.real_imports.items()
-                            if name in _STDIO_NOOP}
 
         regions = [(STACK_BASE, STACK_SIZE), (SCRATCH_DST, PAGE),
                    (SCRATCH_SRC, PAGE), (TRAP_ADDR, PAGE),
@@ -539,6 +678,64 @@ class ElfEmulator:
         uc.mem_write(TLS_BASE + 0x28, struct.pack("<Q", SENTINEL_CANARY))
         uc.reg_write(UC_X86_REG_FS_BASE, TLS_BASE)
         self._init_libc_globals(uc)
+        if self.libc is not None:
+            if self.init_libc:
+                self.libc_init = self._init_via_start_main(uc)
+            else:
+                self.libc_init = "minimal"
+
+    def init_only(self) -> dict:
+        """只做装载与 libc 初始化, 不跑目标函数 —— 供自检与测试."""
+        uc = Uc(UC_ARCH_X86, UC_MODE_64)
+        self._uc = uc
+        self._prepare(uc)
+        return {"libc_init": self.libc_init, "initialized": self.libc_initialized}
+
+    def call(self, name: str, *args: int, limit: int = 200_000) -> Optional[int]:
+        """在当前镜像上调用一个已解析符号, 返回 rax; 解析不到或异常返回 None.
+
+        __libc_start_main 初始化之后调用 libc 函数, 是验证「初始化是否生效」最直接的方式.
+        """
+        uc = getattr(self, "_uc", None)
+        if uc is None:
+            raise EmulationError("先调用 init_only() 或 run() 建立镜像")
+        addr = self.libc_symbols.get(name) or self.main_exports.get(name)
+        if not addr:
+            return None
+        regs = (UC_X86_REG_RDI, UC_X86_REG_RSI, UC_X86_REG_RDX,
+                UC_X86_REG_RCX, UC_X86_REG_R8, UC_X86_REG_R9)
+        for reg, val in zip(regs, args):
+            uc.reg_write(reg, val)
+        rsp = STACK_BASE + STACK_SIZE - 0x100
+        uc.mem_write(rsp, struct.pack("<Q", TRAP_ADDR))
+        uc.reg_write(UC_X86_REG_RSP, rsp)
+        try:
+            uc.emu_start(addr, TRAP_ADDR, count=limit)
+        except UcError:
+            return None
+        return uc.reg_read(UC_X86_REG_RAX)
+
+    def run(self, entry: int, callsite: int, func_name: str,
+            intercept: Optional[bool] = None, input_reg: str = "rsi") -> RunResult:
+        """从 entry 跑到哨兵. entry / callsite 都是**未加 bias 的偏移**.
+
+        intercept 三态:
+          None  —— 自动: 装了真 libc 就让它跑真实代码, 否则用内置语义替换目标调用;
+          True  —— 强制在 callsite 用内置语义替换对该函数的调用;
+          False —— 强制让二进制自己执行(例如 call 已指向注入的 wrapper).
+        其余库函数调用: 真 libc 能解析就跑真代码, 否则走假桩 → 钩子接管.
+        """
+        uc = Uc(UC_ARCH_X86, UC_MODE_64)
+        self._uc = uc                              # 保留句柄, 便于事后检查内存/寄存器
+        self.call_regs: dict[str, int] = {}
+        self._prepare(uc)
+
+        if intercept is None:
+            intercept = self.libc is None
+        # 真 libc 下的输出函数仍按无副作用处理(见 _STDIO_NOOP 说明)
+        self.nop_imports = {addr: name for name, addr in self.real_imports.items()
+                            if name in _STDIO_NOOP}
+        uc = self._uc
 
         rsp = STACK_BASE + STACK_SIZE - 0x108      # 模拟「刚被 call 进来」: ≡8 (mod 16)
         uc.mem_write(rsp, struct.pack("<Q", TRAP_ADDR))
@@ -756,6 +953,7 @@ class ElfEmulator:
                       approximated=bool(self.assumed_imports),
                       assumed_imports=tuple(sorted(set(self.assumed_imports))),
                       real_libc=str(self.libc_path) if self.libc is not None else None,
+                      libc_init=self.libc_init,
                       call_regs={k: hex(v) for k, v in self.call_regs.items()} or None)
 
         if self._canary_bad:

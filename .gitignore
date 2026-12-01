@@ -14,6 +14,9 @@ build/
 *.spec
 !dilipa-tool/dilipa.spec
 *.elf
+# 真实样本靠 scripts/get_samples.py 现取, 不入库
+*.apk
+dilipa-tool/samples/real/
 .idea/
 .vscode/
 *.iml
