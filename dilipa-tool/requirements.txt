@@ -6,3 +6,8 @@ click>=8.0
 # 符号版本等形态); 不装则自动回退到内置的 pyelftools 解析, 功能不中断.
 # 安装: pip install pwntools
 # pwntools>=4.9
+
+# 可选依赖: 仅 `dilipa prove`(动态验证) 与 wrapper 语义测试需要.
+# 不装时其余子命令完全正常 — prove 会显式提示缺少 unicorn 并退出.
+# 安装: pip install unicorn
+# unicorn>=2.1

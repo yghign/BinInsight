@@ -7,7 +7,7 @@ from setuptools import setup, find_packages
 
 setup(
     name="dilipa",
-    version="0.1.0",
+    version="0.5.0",
     description="把二进制补丁表达为对提升后 C 代码的编辑",
     long_description=open("README.md", encoding="utf-8").read(),
     long_description_content_type="text/markdown",

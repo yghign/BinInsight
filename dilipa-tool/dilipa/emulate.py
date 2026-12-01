@@ -1,0 +1,809 @@
+"""Unicorn 具体执行验证 —— 证明漏洞真实存在 / 补丁确实阻断.
+
+定位: 静态分析说「这里有个 strcpy, 容量 64」只是判断; 本模块把它变成可观测证据:
+  以受控输入从函数入口跑一遍, 看**保存的返回地址有没有被写坏**.
+
+判定口径 (单一, 不叠加):
+  vulnerable   —— 返回地址槽 [rbp+8] 落在被写入的字节区间内, ret 后跳出映射区,
+                  或栈保护金丝雀被写坏并触发 __stack_chk_fail
+  safe         —— 跑到哨兵地址正常返回, 且返回地址槽未被写
+  inconclusive —— 没跑到危险调用就停了 / 指令数超限 / 非白名单导入函数等
+
+PIE / ET_DYN 支持:
+  真实二进制多是 PIE, 所有地址都是相对偏移, 装载时统一加一个 load bias
+  (PIE_BIAS), 并按 .rela.dyn / .rela.plt 应用重定位:
+    R_X86_64_RELATIVE  → 写入 bias + addend
+    R_X86_64_64 / GLOB_DAT / JUMP_SLOT → 已定义符号写 bias + st_value;
+                                          未定义(外部导入)指向本模块分配的假导入桩,
+                                          由代码钩子接管语义
+  假导入桩: 每个未解析导入占一个 16 字节槽, 间接调用落到桩上即被拦截,
+  因此 -fno-plt / musl 的 `call qword ptr [rip+got]` 形态也能跑.
+  未模拟的库函数 (如 __libc_start_main) 一律判 inconclusive, 不猜.
+
+刻意不做的:
+  * 不模拟完整 libc: 只实现 strcpy/strncpy/strcat/memcpy/memset/strlen/puts/printf.
+  * 不建 CFG: 与 disassemble() 一致, 按实际执行流走.
+  * 不跑动态链接器: 不走 ld.so, 由本模块自己做重定位.
+"""
+from __future__ import annotations
+
+import struct
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional
+
+from elftools.elf.constants import SH_FLAGS
+from elftools.elf.elffile import ELFFile
+from unicorn import (
+    Uc, UcError, UC_ARCH_X86, UC_HOOK_CODE, UC_HOOK_MEM_WRITE,
+    UC_HOOK_MEM_WRITE_UNMAPPED, UC_HOOK_MEM_READ_UNMAPPED, UC_MODE_64, UC_PROT_ALL,
+)
+try:                                   # 不同版本常量位置略有差异
+    from unicorn import UC_ERR_FETCH_UNMAPPED
+except ImportError:                    # pragma: no cover
+    UC_ERR_FETCH_UNMAPPED = 8
+from unicorn.x86_const import (
+    UC_X86_REG_FS_BASE, UC_X86_REG_RAX, UC_X86_REG_RBP, UC_X86_REG_RCX,
+    UC_X86_REG_RDI, UC_X86_REG_RDX, UC_X86_REG_RIP, UC_X86_REG_RSI,
+    UC_X86_REG_RSP,
+)
+
+PAGE = 0x1000
+STACK_BASE = 0x7FF00000
+STACK_SIZE = 0x20000
+SCRATCH_DST = 0x5FF00000
+SCRATCH_SRC = 0x5FF01000
+TRAP_ADDR = 0x4FF00000
+IMPORT_BASE = 0x3FF00000       # 假导入桩区 (每槽 16 字节, 共 4096 个)
+IMPORT_SLOTS = 0x10000
+TLS_BASE = 0x3FE00000          # 供 fs:0x28 取栈金丝雀
+HEAP_BASE = 0x5FF10000         # malloc 凹 bump 分配区
+HEAP_SIZE = 0x100000
+LIBC_BIAS = 0x20000000         # 真 libc 的装载基址 (与主程序 PIE_BIAS 不重叠)
+PIE_BIAS = 0x10000000          # ET_DYN 的装载基址
+
+SENTINEL_CANARY = 0x1122334455667788
+
+_MAX_CSTR = 0x2000
+_STR_FUNCS = {"strcpy", "strncpy", "strcat", "stpcpy"}
+_MEM_FUNCS = {"memcpy", "memset", "strlen", "puts", "printf", "putchar", "fputs"}
+# 纯读取比较类: 语义可实现且不影响缓冲区内容
+_PURE_FUNCS = {"strcmp", "strncmp", "memcmp", "strchr", "strrchr"}
+# 分配类: 用凹 bump 分配器满足, 避免真实二进制在 malloc 上停摆
+_ALLOC_FUNCS = {"malloc", "calloc", "realloc", "strdup"}
+# 对本问题无副作用的函数: 返回 0 即可(写日志/本地化/退出登记等)
+_BENIGN_FUNCS = {
+    "setlocale", "bindtextdomain", "textdomain", "utmpxname", "atexit",
+    "__cxa_atexit", "free", "srand", "srandom", "fflush", "fclose",
+    "close", "iconv_close", "nl_langinfo",
+    "setutxent", "endutxent",
+}
+# 装载真 libc 后仍按无副作用处理: 这些只产生输出, 不参与缓冲区拷贝与返回地址判定.
+# 不拦它们就得先把 stdio 缓冲完整初始化, 否则 libc 内部会往假 FILE 指针上写.
+_STDIO_NOOP = {
+    "puts", "printf", "fprintf", "fputs", "fwrite", "putchar", "putc",
+    "fflush", "perror", "puts_unlocked", "fputs_unlocked", "putchar_unlocked",
+    "fputc", "fputc_unlocked",
+}
+
+_R_X86_64_64 = 1
+_R_X86_64_GLOB_DAT = 6
+_R_X86_64_JUMP_SLOT = 7
+_R_X86_64_RELATIVE = 8
+
+
+class EmulationError(RuntimeError):
+    """无法建立可执行镜像 / 目标不可达."""
+
+
+@dataclass
+class RunResult:
+    verdict: str                       # vulnerable / safe / inconclusive
+    reason: str
+    return_address_overwritten: bool = False
+    canary_corrupted: bool = False
+    saved_return_address: Optional[int] = None
+    return_address_slot: Optional[int] = None
+    destination: Optional[int] = None
+    capacity: Optional[int] = None
+    input_len: int = 0
+    bytes_written: int = 0
+    bytes_past_capacity: int = 0
+    instructions: int = 0
+    stopped_at: str = "unknown"
+    load_bias: int = 0
+    approximated: bool = False
+    assumed_imports: tuple = ()
+    real_libc: Optional[str] = None
+    call_regs: Optional[dict] = None
+
+    def as_dict(self) -> dict:
+        return {
+            "verdict": self.verdict,
+            "reason": self.reason,
+            "return_address_overwritten": self.return_address_overwritten,
+            "canary_corrupted": self.canary_corrupted,
+            "saved_return_address": hex(self.saved_return_address) if self.saved_return_address is not None else None,
+            "return_address_slot": hex(self.return_address_slot) if self.return_address_slot is not None else None,
+            "destination": hex(self.destination) if self.destination else None,
+            "capacity": self.capacity,
+            "input_len": self.input_len,
+            "bytes_written": self.bytes_written,
+            "bytes_past_capacity": self.bytes_past_capacity,
+            "instructions": self.instructions,
+            "stopped_at": self.stopped_at,
+            "load_bias": hex(self.load_bias),
+            "approximated": self.approximated,
+            "assumed_imports": list(self.assumed_imports),
+            "real_libc": self.real_libc,
+            "call_regs": self.call_regs,
+        }
+
+
+@dataclass
+class _Write:
+    start: int
+    size: int
+
+    def covers(self, addr: int) -> bool:
+        return self.start <= addr < self.start + self.size
+
+
+class ElfEmulator:
+    """把一个 ELF 按 vaddr(+bias) 就位到 Unicorn, 执行到哨兵或异常为止."""
+
+    def __init__(self, path: str | Path, input_bytes: bytes, capacity: Optional[int] = None,
+                 max_insns: int = 200000, assume_noop: bool = False,
+                 libc_path: Optional[str] = None):
+        self.path = Path(path)
+        self.blob = self.path.read_bytes()
+        self.input_bytes = input_bytes
+        self.capacity = capacity
+        self.max_insns = max_insns
+        self.assume_noop = assume_noop
+        self.libc_path = libc_path
+        self.libc = None                    # SharedObject | None
+        self.libc_symbols: dict[str, int] = {}
+        self.main_exports: dict[str, int] = {}
+        self.real_imports: dict[str, int] = {}   # 导入名 → 真 libc 地址
+        self.nop_imports: dict[int, str] = {}    # 真 libc 里仍按无副作用处理的函数地址
+        self.call_regs: dict[str, int] = {}      # 调用点寄存器现场(证据)
+        self.envp = 0                            # 伪造的 environ 数组地址
+        self.assumed_imports: list[str] = []
+        self._writes: list[_Write] = []
+        self._mark = 0
+        self._insns = 0
+        self._slot: Optional[int] = None
+        self._saved_ra: Optional[int] = None
+        self._dst: Optional[int] = None
+        self._entry_ra: Optional[int] = None      # 伪造的入口返回地址槽(栈顶)
+        self._fault_rip: Optional[int] = None     # 取指失败时的 PC
+        self._written_len = 0
+        self._stop_reason = "unknown"
+        self._canary_bad = False
+        self._intercept = True
+        self._callsite = 0
+        self._heap_ptr = HEAP_BASE
+        self._imports: dict[int, str] = {}      # 桩地址 → 函数名
+        self._stubs: dict[str, int] = {}        # 函数名 → 桩地址
+
+        with self.path.open("rb") as f:
+            elf = ELFFile(f)
+            self.e_type = str(elf.header.e_type)
+        self.bias = PIE_BIAS if self.e_type == "ET_DYN" else 0
+
+    # ── 镜像装载 ────────────────────────────────────────────────
+
+    def _alloc_sections(self):
+        with self.path.open("rb") as f:
+            elf = ELFFile(f)
+            secs = []
+            for sec in elf.iter_sections():
+                flags = int(sec["sh_flags"])
+                if not flags & int(SH_FLAGS.SHF_ALLOC):
+                    continue
+                if not sec["sh_size"] or not sec["sh_addr"]:
+                    continue
+                secs.append({
+                    "addr": int(sec["sh_addr"]),
+                    "size": int(sec["sh_size"]),
+                    "off": int(sec["sh_offset"]),
+                    "nobits": sec["sh_type"] == "SHT_NOBITS",
+                })
+        secs.sort(key=lambda s: s["addr"])
+        out = []
+        for s in secs:                       # 去重叠: 落在前一节区间内的跳过
+            if out and s["addr"] < out[-1]["addr"] + out[-1]["size"]:
+                continue
+            out.append(s)
+        return out
+
+    def _page_ranges(self, secs) -> list[tuple[int, int]]:
+        ranges = []
+        for s in secs:
+            lo = (self.bias + s["addr"]) & ~(PAGE - 1)
+            hi = (self.bias + s["addr"] + s["size"] + PAGE - 1) & ~(PAGE - 1)
+            ranges.append((lo, hi))
+        for prev, nxt in zip(secs, secs[1:]):
+            gap_lo = prev["addr"] + prev["size"]
+            gap_hi = nxt["addr"]
+            if gap_hi > gap_lo:
+                ranges.append(((self.bias + gap_lo) & ~(PAGE - 1),
+                               (self.bias + gap_hi + PAGE - 1) & ~(PAGE - 1)))
+        reserved = [(IMPORT_BASE, IMPORT_BASE + IMPORT_SLOTS), (TRAP_ADDR, TRAP_ADDR + PAGE),
+                    (SCRATCH_DST, SCRATCH_DST + 2 * PAGE), (STACK_BASE, STACK_BASE + STACK_SIZE),
+                    (TLS_BASE, TLS_BASE + PAGE)]
+        merged: list[tuple[int, int]] = []
+        for lo, hi in sorted(ranges):
+            for rlo, rhi in reserved:
+                if lo < rhi and rlo < hi:
+                    raise EmulationError(
+                        f"共享库映射区间 {hex(lo)}-{hex(hi)} 与模拟器保留区 "
+                        f"{hex(rlo)}-{hex(rhi)} 重叠; 请调整 PIE_BIAS")
+            if merged and lo <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+            else:
+                merged.append((lo, hi))
+        return merged
+
+    def _load_image(self, uc: Uc) -> None:
+        secs = self._alloc_sections()
+        if not secs:
+            raise EmulationError("没有可加载的 SHF_ALLOC 节, 无法建立执行镜像")
+        for lo, hi in self._page_ranges(secs):
+            uc.mem_map(lo, hi - lo, UC_PROT_ALL)
+        for s in secs:
+            if s["nobits"]:
+                continue          # .bss 必须是零: 从文件拷会把后续节的字节灌进来
+            end = min(s["size"], max(0, len(self.blob) - s["off"]))
+            if end > 0:
+                uc.mem_write(self.bias + s["addr"], self.blob[s["off"]:s["off"] + end])
+        # 节间空隙按「文件偏移 ↔ 虚拟地址」线性对应写入, 与 patch_backend 的假设一致,
+        # 这样注入到空隙里的 wrapper 字节才能被取到.
+        for prev, nxt in zip(secs, secs[1:]):
+            mem_gap = nxt["addr"] - (prev["addr"] + prev["size"])
+            file_gap = nxt["off"] - (prev["off"] + prev["size"])
+            if mem_gap <= 0 or file_gap <= 0:
+                continue
+            n = min(mem_gap, file_gap)
+            uc.mem_write(self.bias + prev["addr"] + prev["size"],
+                         self.blob[prev["off"] + prev["size"]:prev["off"] + prev["size"] + n])
+
+    # ── 假导入桩 ────────────────────────────────────────────────
+
+    def _stub_for(self, name: str) -> int:
+        addr = self._stubs.get(name)
+        if addr is None:
+            if len(self._stubs) >= IMPORT_SLOTS // 16:
+                raise EmulationError("导入函数过多, 假桩区不足")
+            addr = IMPORT_BASE + len(self._stubs) * 16
+            self._stubs[name] = addr
+            self._imports[addr] = name
+        return addr
+
+    # ── 重定位 ──────────────────────────────────────────────────
+
+    def _main_defined_symbols(self) -> dict[str, int]:
+        out: dict[str, int] = {}
+        with self.path.open("rb") as f:
+            elf = ELFFile(f)
+            dyn = elf.get_section_by_name(".dynsym")
+            if dyn is None:
+                return out
+            for sym in dyn.iter_symbols():  # type: ignore[attr-defined]
+                if sym["st_shndx"] == "SHN_UNDEF" or not int(sym["st_value"]):
+                    continue
+                if sym.name and sym.name not in out:
+                    out[sym.name] = self.bias + int(sym["st_value"])
+        return out
+
+    def _resolve_import(self, name: str) -> Optional[int]:
+        """动态链接查找顺序: 主程序定义优先(可抢占), 其次 libc."""
+        return self.main_exports.get(name) or self.libc_symbols.get(name)
+
+    def _load_libc(self, uc: Uc) -> None:
+        from .loader import SharedObject, LoaderError
+        try:
+            self.libc = SharedObject(self.libc_path, LIBC_BIAS)
+            self.libc.map(uc)
+            self.libc_symbols = self.libc.symbols()
+        except LoaderError as e:
+            raise EmulationError(f"装载 libc 失败: {e}") from e
+        lo, hi = self.libc.range
+        for rlo, rhi in ((STACK_BASE, STACK_BASE + STACK_SIZE),
+                         (SCRATCH_DST, SCRATCH_DST + 2 * PAGE),
+                         (TRAP_ADDR, TRAP_ADDR + PAGE),
+                         (IMPORT_BASE, IMPORT_BASE + IMPORT_SLOTS)):
+            if lo < rhi and rlo < hi:
+                raise EmulationError("libc 映射区间与模拟器保留区重叠")
+
+    def _apply_relocations(self, uc: Uc) -> None:
+        """按 .rela.* 应用重定位; 优先解析到真 libc, 否则指向假桩由钩子接管."""
+        import_slots: list[int] = []
+        with self.path.open("rb") as f:
+            elf = ELFFile(f)
+            for sec in elf.iter_sections():
+                if sec["sh_type"] != "SHT_RELA":
+                    continue
+                try:
+                    symtab = elf.get_section(sec["sh_link"])
+                except Exception:
+                    continue
+                for rel in sec.iter_relocations():  # type: ignore[attr-defined]
+                    r_info = int(rel["r_info"])
+                    rtype = r_info & 0xFFFFFFFF
+                    sym_idx = r_info >> 32
+                    offset = self.bias + int(rel["r_offset"])
+                    addend = int(rel["r_addend"])
+
+                    if rtype == _R_X86_64_RELATIVE:
+                        value = self.bias + addend
+                    elif rtype in (_R_X86_64_64, _R_X86_64_GLOB_DAT, _R_X86_64_JUMP_SLOT):
+                        if sym_idx == 0:
+                            value = self.bias + addend
+                        else:
+                            sym = symtab.get_symbol(sym_idx)  # type: ignore[attr-defined]
+                            if sym["st_shndx"] == "SHN_UNDEF" or not int(sym["st_value"]):
+                                real = self._resolve_import(sym.name)
+                                if real is not None:
+                                    self.real_imports[sym.name] = real
+                                    value = real
+                                else:
+                                    stub = self._stub_for(sym.name)
+                                    import_slots.append(stub)
+                                    value = stub
+                            else:
+                                value = self.bias + int(sym["st_value"]) + (
+                                    addend if rtype == _R_X86_64_64 else 0)
+                    else:
+                        continue        # IRELATIVE / COPY / TLS 等本版不处理
+
+                    try:
+                        uc.mem_write(offset, struct.pack("<Q", value & 0xFFFFFFFFFFFFFFFF))
+                    except UcError:
+                        continue        # 落在未映射区(如 .tbss), 跳过而非崩溃
+
+        if import_slots:
+            uc.mem_map(IMPORT_BASE, IMPORT_SLOTS, UC_PROT_ALL)
+            for addr in import_slots:
+                uc.mem_write(addr, b"\xC3" + b"\x90" * 15)   # 占位 ret; 实际由钩子接管
+
+        # SHT_RELR(.relr.dyn): Alpine / 新版 ld 默认开启的打包相对重定位,
+        # 不处理会让所有全局指针停在裸偏移上.
+        from .loader import apply_relr
+        with self.path.open("rb") as f:
+            self.relr_count = apply_relr(uc, ELFFile(f), self.bias)
+
+    # ── 导入函数语义 ─────────────────────────────────────────────
+
+    def _read_cstr(self, uc: Uc, addr: int, limit: int = _MAX_CSTR) -> bytes:
+        out = bytearray()
+        for i in range(limit):
+            try:
+                b = uc.mem_read(addr + i, 1)
+            except UcError:
+                break
+            if not b or b[0] == 0:
+                break
+            out.append(b[0])
+        return bytes(out)
+
+    def _emu_strcpy(self, uc: Uc, name: str) -> None:
+        dst = uc.reg_read(UC_X86_REG_RDI)
+        src = uc.reg_read(UC_X86_REG_RSI)
+        data = self._read_cstr(uc, src)
+        if name == "strncpy":
+            n = uc.reg_read(UC_X86_REG_RDX)
+            payload = data[:n] + b"\x00" * max(0, n - len(data))
+        elif name == "strcat":
+            payload = self._read_cstr(uc, dst) + data + b"\x00"
+        else:
+            payload = data + b"\x00"
+        try:
+            uc.mem_write(dst, payload)
+        except UcError:
+            # 写到未映射区本身就是越界证据: 逐字节写, 能写多少算多少
+            for i, byte in enumerate(payload):
+                try:
+                    uc.mem_write(dst + i, bytes([byte]))
+                except UcError:
+                    break
+            payload = payload[:i + 1]
+        # 宿主侧写入不会触发 UC_HOOK_MEM_WRITE, 必须自己登记, 否则返回地址覆盖检测不到
+        self._writes.append(_Write(dst, len(payload)))
+        self._dst = dst
+        self._written_len = len(payload)
+        uc.reg_write(UC_X86_REG_RAX, dst)
+
+    def _emu_simple(self, uc: Uc, name: str) -> None:
+        rdi = uc.reg_read(UC_X86_REG_RDI)
+        if name == "strlen":
+            uc.reg_write(UC_X86_REG_RAX, len(self._read_cstr(uc, rdi)))
+        elif name in ("memcpy", "memset"):
+            n = uc.reg_read(UC_X86_REG_RDX)
+            if name == "memcpy":
+                data = bytes(uc.mem_read(uc.reg_read(UC_X86_REG_RSI), n))
+            else:
+                data = bytes([uc.reg_read(UC_X86_REG_RSI) & 0xFF]) * n
+            try:
+                uc.mem_write(rdi, data)
+                self._written_len = n
+                self._writes.append(_Write(rdi, n))   # 同上: 宿主写入需手动登记
+            except UcError:
+                pass
+            self._dst = rdi
+            uc.reg_write(UC_X86_REG_RAX, rdi)
+        else:
+            uc.reg_write(UC_X86_REG_RAX, 0)
+
+    # ── libc 全局状态初始化 ──────────────────────────────────────
+
+    def _init_libc_globals(self, uc: Uc) -> None:
+        """建立 musl 依赖的最小全局状态, 不跑 __libc_start_main.
+
+        做三件事:
+          1. TLS 里写 pthread 自指针(fs:0 → 自身). musl 的
+             __errno_location() 就是 &__pthread_self()->errno;
+             FS:0 为 0 时它返回空指针, 调用方一写 errno 就落到未映射区 ——
+             这正是「写未映射」类 inconclusive 的主要来源.
+             musl x86_64 的 pthread 布局: self@0x00, canary@0x28, errno@0x50.
+          2. 写 environ 指针, 指向一组最小环境变量, 让 getenv / env 遍历可用.
+          3. 清零 errno 槽.
+
+        不做的: 不初始化 stdio 缓冲、不建线程、不跑 init_array —— 这些需要
+        __libc_start_main 的完整调用序列, 本版不做; 报告里的 real_libc 字段
+        只表示「已装载并重定位」, 不等于「已完成 libc 初始化」.
+        """
+        uc.mem_write(TLS_BASE, struct.pack("<Q", TLS_BASE))      # pthread->self
+        uc.mem_write(TLS_BASE + 0x50, struct.pack("<i", 0))      # pthread->errno_val
+
+        env = [b"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+               b"LANG=C", b"LC_ALL=C", b"TZ=UTC"]
+        cursor = HEAP_BASE + HEAP_SIZE - 0x400                   # 堆尾, 避开 bump 分配区
+        ptrs = []
+        for item in env:
+            uc.mem_write(cursor, item + b"\x00")
+            ptrs.append(cursor)
+            cursor += (len(item) + 16) & ~15
+        array = cursor
+        uc.mem_write(array, b"".join(struct.pack("<Q", p) for p in ptrs)
+                     + struct.pack("<Q", 0))
+        self.envp = array
+
+        if self.libc is not None:
+            for name in ("environ", "_environ", "__environ"):
+                addr = self.libc_symbols.get(name)
+                if not addr:
+                    continue
+                try:
+                    uc.mem_write(addr, struct.pack("<Q", array))
+                except UcError:
+                    pass
+
+    def _ret_from_import(self, uc: Uc) -> None:
+        """导入函数是 call 进来的: 栈顶是返回地址, 弹栈返回."""
+        rsp = uc.reg_read(UC_X86_REG_RSP)
+        try:
+            ra = struct.unpack("<Q", uc.mem_read(rsp, 8))[0]
+        except UcError:
+            self._stop_reason = "bad-return-stack"
+            uc.emu_stop()
+            return
+        uc.reg_write(UC_X86_REG_RSP, rsp + 8)
+        uc.reg_write(UC_X86_REG_RIP, ra)
+
+    # ── 执行 ────────────────────────────────────────────────────
+
+    def run(self, entry: int, callsite: int, func_name: str,
+            intercept: Optional[bool] = None, input_reg: str = "rsi") -> RunResult:
+        """从 entry 跑到哨兵. entry / callsite 都是**未加 bias 的偏移**.
+
+        intercept 三态:
+          None  —— 自动: 装了真 libc 就让它跑真实代码, 否则用内置语义替换目标调用;
+          True  —— 强制在 callsite 用内置语义替换对该函数的调用;
+          False —— 强制让二进制自己执行(例如 call 已指向注入的 wrapper).
+        其余库函数调用: 真 libc 能解析就跑真代码, 否则走假桩 → 钩子接管.
+        """
+        uc = Uc(UC_ARCH_X86, UC_MODE_64)
+        self._uc = uc                              # 保留句柄, 便于事后检查内存/寄存器
+        self.call_regs: dict[str, int] = {}
+        self._load_image(uc)
+        if self.libc_path:
+            self.main_exports = self._main_defined_symbols()
+            self._load_libc(uc)
+        self._apply_relocations(uc)
+        if self.libc is not None:
+            # libc 自己的重定位: 查找顺序同样是 主程序 → libc
+            self.libc.apply_relocations(uc, self._resolve_import, self._stub_for)
+
+        if intercept is None:
+            intercept = self.libc is None
+        # 真 libc 下的输出函数仍按无副作用处理(见 _STDIO_NOOP 说明)
+        self.nop_imports = {addr: name for name, addr in self.real_imports.items()
+                            if name in _STDIO_NOOP}
+
+        regions = [(STACK_BASE, STACK_SIZE), (SCRATCH_DST, PAGE),
+                   (SCRATCH_SRC, PAGE), (TRAP_ADDR, PAGE),
+                   (TLS_BASE, PAGE), (HEAP_BASE, HEAP_SIZE)]
+        if self.assume_noop:
+            # 近似模式下桩函数常返回 NULL, 调用方会往地址 0 写/读;
+            # 把零页映射出来, 让近似执行能继续走完(结论仍标记 approximated).
+            regions.append((0, PAGE))
+        for base, size in regions:
+            try:
+                uc.mem_map(base, size, UC_PROT_ALL)
+            except UcError:
+                pass  # 可能被镜像区间覆盖, 忽略
+
+        # 栈金丝雀: 真实二进制 prologue 会读 fs:0x28
+        uc.mem_write(TLS_BASE + 0x28, struct.pack("<Q", SENTINEL_CANARY))
+        uc.reg_write(UC_X86_REG_FS_BASE, TLS_BASE)
+        self._init_libc_globals(uc)
+
+        rsp = STACK_BASE + STACK_SIZE - 0x108      # 模拟「刚被 call 进来」: ≡8 (mod 16)
+        uc.mem_write(rsp, struct.pack("<Q", TRAP_ADDR))
+        uc.reg_write(UC_X86_REG_RSP, rsp)
+        self._entry_ra = rsp                        # 本函数保存的返回地址所在栈槽
+
+        uc.mem_write(SCRATCH_SRC, self.input_bytes + b"\x00")
+        uc.reg_write(UC_X86_REG_RDI, SCRATCH_DST)
+        reg = {"rsi": UC_X86_REG_RSI, "rdx": UC_X86_REG_RDX, "rcx": UC_X86_REG_RCX}.get(input_reg)
+        if reg is None:
+            raise EmulationError(f"不支持的输入寄存器: {input_reg}")
+        uc.reg_write(reg, SCRATCH_SRC)
+
+        self._intercept = intercept
+        self._callsite = self.bias + callsite
+        start = self.bias + entry
+
+        def _on_code(uc_, address, size, _ud):
+            self._insns += 1
+            if self._insns > self.max_insns:
+                self._stop_reason = "instruction-limit"
+                uc_.emu_stop()
+                return
+            if address == TRAP_ADDR:
+                self._stop_reason = "trap"
+                uc_.emu_stop()
+                return
+
+            if address == self._callsite:
+                self.call_regs = {
+                    "rdi": uc_.reg_read(UC_X86_REG_RDI),
+                    "rsi": uc_.reg_read(UC_X86_REG_RSI),
+                    "rdx": uc_.reg_read(UC_X86_REG_RDX),
+                    "rbp": uc_.reg_read(UC_X86_REG_RBP),
+                    "rsp": uc_.reg_read(UC_X86_REG_RSP),
+                }
+                if self._dst is None:
+                    self._dst = uc_.reg_read(UC_X86_REG_RDI)
+                self._mark = len(self._writes)
+                self._slot = uc_.reg_read(UC_X86_REG_RBP) + 8
+                try:
+                    self._saved_ra = struct.unpack("<Q", uc_.mem_read(self._slot, 8))[0]
+                except UcError:
+                    self._saved_ra = None
+                if not self._intercept:
+                    return           # 让补丁后的 wrapper 自己跑
+                self._dispatch(uc_, func_name, address, size)
+                return
+
+            name = self._imports.get(address)
+            if name is not None:
+                self._dispatch(uc_, name, address, size)
+                return
+            if address in self.nop_imports:
+                uc_.reg_write(UC_X86_REG_RAX, 0)
+                self._ret_from_import(uc_)
+
+        def _on_write(uc_, _access, address, size, _value, _ud):
+            self._writes.append(_Write(address, size))
+
+        def _on_unmapped_write(uc_, _access, address, size, _value, _ud):
+            # 立刻停下并记录「写到哪、从哪条指令写的」——比笼统的 uc-error 可诊断得多
+            pc = uc_.reg_read(UC_X86_REG_RIP)
+            self._stop_reason = f"unmapped-write:{hex(address)}@{hex(pc)}"
+            uc_.emu_stop()
+
+        def _on_unmapped_read(uc_, _access, address, size, _value, _ud):
+            pc = uc_.reg_read(UC_X86_REG_RIP)
+            self._stop_reason = f"unmapped-read:{hex(address)}@{hex(pc)}"
+            uc_.emu_stop()
+
+        uc.hook_add(UC_HOOK_CODE, _on_code)
+        uc.hook_add(UC_HOOK_MEM_WRITE, _on_write)
+        uc.hook_add(UC_HOOK_MEM_WRITE_UNMAPPED, _on_unmapped_write)
+        uc.hook_add(UC_HOOK_MEM_READ_UNMAPPED, _on_unmapped_read)
+
+        try:
+            uc.emu_start(start, TRAP_ADDR, count=self.max_insns)
+        except UcError as e:
+            if self._stop_reason == "unknown":
+                self._stop_reason = f"uc-error:{e.errno}"
+            try:
+                self._fault_rip = uc.reg_read(UC_X86_REG_RIP)
+            except UcError:
+                pass
+
+        # emu_start 的 until 地址不触发 code hook, 需在返回后补判「停在哨兵」
+        if self._stop_reason == "unknown":
+            try:
+                if uc.reg_read(UC_X86_REG_RIP) == TRAP_ADDR:
+                    self._stop_reason = "trap"
+            except UcError:
+                pass
+
+        return self._verdict()
+
+    def _emu_pure(self, uc: Uc, name: str) -> None:
+        """只读比较类函数: 不写内存, 只影响 rax."""
+        rdi = uc.reg_read(UC_X86_REG_RDI)
+        rsi = uc.reg_read(UC_X86_REG_RSI)
+        if name in ("strcmp", "strncmp"):
+            a = self._read_cstr(uc, rdi)
+            b = self._read_cstr(uc, rsi)
+            if name == "strncmp":
+                n = uc.reg_read(UC_X86_REG_RDX)
+                a, b = a[:n], b[:n]
+            uc.reg_write(UC_X86_REG_RAX, (a > b) - (a < b))
+        elif name == "memcmp":
+            n = uc.reg_read(UC_X86_REG_RDX)
+            try:
+                a = bytes(uc.mem_read(rdi, n))
+                b = bytes(uc.mem_read(rsi, n))
+            except UcError:
+                uc.reg_write(UC_X86_REG_RAX, 0)
+                return
+            uc.reg_write(UC_X86_REG_RAX, (a > b) - (a < b))
+        else:                       # strchr / strrchr
+            ch = uc.reg_read(UC_X86_REG_RSI) & 0xFF
+            s = self._read_cstr(uc, rdi)
+            pos = s.rfind(bytes([ch])) if name == "strrchr" else s.find(bytes([ch]))
+            uc.reg_write(UC_X86_REG_RAX, rdi + pos if pos >= 0 else 0)
+
+    def _emu_alloc(self, uc: Uc, name: str) -> None:
+        """凹 bump 分配: 够用即可, 不模拟真实堆布局."""
+        if name == "calloc":
+            n = uc.reg_read(UC_X86_REG_RDI) * uc.reg_read(UC_X86_REG_RSI)
+            fill = b"\x00" * n
+        elif name == "strdup":
+            src = self._read_cstr(uc, uc.reg_read(UC_X86_REG_RDI))
+            n = len(src) + 1
+            fill = src + b"\x00"
+        else:                       # malloc / realloc(重新分配, 不复制旧内容)
+            n = uc.reg_read(UC_X86_REG_RDI)
+            fill = b"\x00" * n
+        n = max(1, n)
+        if self._heap_ptr + n > HEAP_BASE + HEAP_SIZE:
+            uc.reg_write(UC_X86_REG_RAX, 0)     # 堆耗尽: 返回 NULL, 让失败分支自然走
+            return
+        ptr = self._heap_ptr
+        self._heap_ptr += (n + 15) & ~15
+        try:
+            uc.mem_write(ptr, fill)
+        except UcError:
+            pass
+        uc.reg_write(UC_X86_REG_RAX, ptr)
+
+    def _dispatch(self, uc: Uc, name: str, address: int, size: int) -> None:
+        """把一个导入函数调用换成内置语义, 然后按 call 语义返回."""
+        if name in _STR_FUNCS:
+            self._emu_strcpy(uc, name)
+        elif name in _MEM_FUNCS:
+            self._emu_simple(uc, name)
+        elif name in _PURE_FUNCS:
+            self._emu_pure(uc, name)
+        elif name in _ALLOC_FUNCS:
+            self._emu_alloc(uc, name)
+        elif name in _BENIGN_FUNCS:
+            uc.reg_write(UC_X86_REG_RAX, 0)
+        elif name == "__errno_location":
+            # 返回可写的 errno 槽, 否则调用方会往地址 0 写
+            uc.reg_write(UC_X86_REG_RAX, HEAP_BASE + HEAP_SIZE - 16)
+        elif name == "__stack_chk_fail":
+            self._canary_bad = True
+            self._stop_reason = "stack-canary"
+            uc.emu_stop()
+            return
+        else:
+            if self.assume_noop:
+                # 显式近似模式: 未知导入按「返回 0」放行, 结论会标记 approximated
+                self.assumed_imports.append(name)
+                uc.reg_write(UC_X86_REG_RAX, 0)
+            else:
+                self._stop_reason = f"unsupported-import:{name}"
+                uc.emu_stop()
+                return
+
+        if address == self._callsite:
+            # 直接在 call 指令处替换: 指令本身未被压栈, 跳到下一条即可
+            uc.reg_write(UC_X86_REG_RIP, address + size)
+        else:
+            self._ret_from_import(uc)
+
+    def _verdict(self) -> RunResult:
+        # 返回地址槽: 首选伪造的入口栈槽(与帧指针无关, -O2 省略 rbp 时也成立);
+        # 若 rbp 恰好落在栈区, 再把它也算作候选(带帧指针的代码更精确).
+        slots: list[int] = []
+        if self._entry_ra is not None:
+            slots.append(self._entry_ra)
+        if self._slot is not None and STACK_BASE <= self._slot < STACK_BASE + STACK_SIZE:
+            slots.append(self._slot)
+        overwritten = any(w.covers(s) for w in self._writes for s in slots)
+        report_slot = slots[0] if slots else None
+
+        # 未替换语义时(跑真 libc 或 wrapper), 用 call 之后的实际写入区间反推写入量.
+        # 只在 dst 附近的有界窗口内统计 —— dst 为 NULL 或窗口无上限时,
+        # 会把无关的栈写也累加进来, 得出 GB 级的假数字.
+        if not self._written_len and self._dst:
+            window = (self.capacity * 4) if self.capacity else PAGE
+            ends = [w.start + w.size for w in self._writes[self._mark:]
+                    if self._dst <= w.start < self._dst + window]
+            if ends:
+                self._written_len = min(max(ends) - self._dst, window)
+
+        past = 0
+        if self._dst is not None and self.capacity:
+            past = max(0, self._written_len - self.capacity)
+
+        common = dict(saved_return_address=self._saved_ra,
+                      return_address_slot=report_slot,
+                      destination=self._dst, capacity=self.capacity,
+                      input_len=len(self.input_bytes),
+                      bytes_written=self._written_len, bytes_past_capacity=past,
+                      instructions=self._insns, stopped_at=self._stop_reason,
+                      load_bias=self.bias,
+                      approximated=bool(self.assumed_imports),
+                      assumed_imports=tuple(sorted(set(self.assumed_imports))),
+                      real_libc=str(self.libc_path) if self.libc is not None else None,
+                      call_regs={k: hex(v) for k, v in self.call_regs.items()} or None)
+
+        if self._canary_bad:
+            return RunResult("vulnerable", "栈保护金丝雀被写坏, 触发 __stack_chk_fail",
+                             return_address_overwritten=False, canary_corrupted=True,
+                             **common)
+
+        if overwritten:
+            return RunResult("vulnerable", "写入覆盖了函数返回地址栈槽",
+                             return_address_overwritten=True, **common)
+
+        if self._stop_reason == f"uc-error:{UC_ERR_FETCH_UNMAPPED}":
+            # 取指失败 ≠ 控制流劫持: 空调用、坏函数指针也会这样.
+            # 必须拿到正面证据 —— 返回地址槽被改写, 或 PC 被输入字节填满.
+            slot_val = None
+            if self._entry_ra is not None:
+                try:
+                    slot_val = struct.unpack("<Q", self._uc.mem_read(self._entry_ra, 8))[0]
+                except (UcError, struct.error):
+                    slot_val = None
+            if slot_val is not None and slot_val != TRAP_ADDR:
+                return RunResult("vulnerable",
+                                 f"返回地址槽被改写为 {hex(slot_val)}, ret 后取指失败",
+                                 return_address_overwritten=True, **common)
+            if self._fault_rip and self.input_bytes:
+                rip_bytes = struct.pack("<Q", self._fault_rip)
+                if set(rip_bytes) <= set(self.input_bytes):
+                    return RunResult("vulnerable",
+                                     f"PC={hex(self._fault_rip)} 完全由输入字节构成, 控制流被输入劫持",
+                                     return_address_overwritten=False, **common)
+            return RunResult("inconclusive",
+                             f"取指到未映射地址(RIP={hex(self._fault_rip or 0)}), 但返回地址槽未被改写"
+                             "且 PC 与输入无关 —— 更像空调用/坏函数指针, 不计为漏洞",
+                             **common)
+
+        if self._stop_reason == "trap" and self._slot is not None:
+            if self.assumed_imports:
+                # 近似执行下「没覆盖」不足以判安全: 未模拟的函数可能藏着依赖
+                return RunResult("inconclusive",
+                                 "近似执行下未覆盖返回地址(依赖未模拟函数, 不足以判安全)",
+                                 return_address_overwritten=False, **common)
+            return RunResult("safe", "执行到哨兵正常返回, 返回地址未被覆盖",
+                             return_address_overwritten=False, **common)
+
+        if self._slot is None and self._stop_reason == "trap":
+            # 跑完却没经过调用点: 入口多半不是该函数起点, 不能据此说安全
+            return RunResult("inconclusive",
+                             "未执行到目标调用点(入口可能不是该函数起点, 可用 --entry 指定)",
+                             **common)
+
+        return RunResult("inconclusive", self._stop_reason or "未到达危险调用", **common)

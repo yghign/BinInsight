@@ -976,5 +976,206 @@ def _do_guard_patch(
     click.echo("    下一步: dilipa verify 原文件 补丁文件  (差分验证, 含 wrapper 三项断言)")
 
 
+# ── prove ────────────────────────────────────────────────────
+
+def _load_callsites(elf: str):
+    info = parse_elf(elf)
+    pltmap = build_plt_map(elf)
+    code = _read_text_section(elf, info)
+    result = disassemble(code, info.text_vaddr or 0, info.arch, info.bits,
+                         pltmap=pltmap, endian=info.endian)
+    return info, pltmap, result
+
+
+def _parse_addr(text: str) -> int:
+    t = text.strip().lower()
+    return int(t[2:] if t.startswith("0x") else t, 16)
+
+
+def _enclosing_func(elf_path: str, addr: int, call_targets=()) -> int | None:
+    """推断 addr 所在函数的起点.
+
+    优先级:
+      1. STT_FUNC 符号且 st_size 覆盖 addr —— 精确;
+      2. .eh_frame 的 FDE 区间覆盖 addr —— 编译器为每个函数留下的展开信息,
+         strip 掉符号也仍在, 是真实二进制最可靠的范围来源;
+      3. 地址 ≤ addr 的 call 目标中最大的一个 —— 仅对直接调用形态有效
+         (-fno-plt 全是间接调用, 这一层会落空);
+      4. 都没有 → None, 由调用方要求显式 --entry.
+    """
+    from elftools.elf.elffile import ELFFile
+    best_exact = None
+    with open(elf_path, "rb") as f:
+        elf = ELFFile(f)
+        for sec_name in (".symtab", ".dynsym"):
+            sec = elf.get_section_by_name(sec_name)
+            if sec is None:
+                continue
+            for sym in sec.iter_symbols():  # type: ignore[attr-defined]
+                if sym["st_info"]["type"] != "STT_FUNC":
+                    continue
+                value = int(sym["st_value"])
+                size = int(sym["st_size"])
+                if value and size and value <= addr < value + size:
+                    best_exact = value if best_exact is None else min(best_exact, value)
+        if best_exact is not None:
+            return best_exact
+
+        try:
+            for fde in elf.get_dwarf_info().EH_CFI_entries():
+                try:
+                    loc = int(fde.header["initial_location"])
+                    rng = int(fde.header["address_range"])
+                except Exception:
+                    continue
+                if rng and loc <= addr < loc + rng:
+                    best_exact = loc if best_exact is None else min(best_exact, loc)
+        except Exception:
+            pass                     # 无 .eh_frame 或解析失败 —— 继续往下退化
+        if best_exact is not None:
+            return best_exact
+
+    floor = [t for t in call_targets if t and t <= addr]
+    return max(floor) if floor else None
+
+
+@main.command(help="动态验证: 以受控输入执行目标函数, 看返回地址是否被覆盖; --against 对照补丁后 ELF")
+@click.argument("elf", type=click.Path(exists=True))
+@click.option("--func", "func_name", default="strcpy", show_default=True, help="危险函数名")
+@click.option("--at", "call_addr", default=None, help="call 指令地址(hex), 默认自动选第一处 --func 调用")
+@click.option("--entry", "entry", default=None,
+              help="执行起点(hex); 默认取调用点所在函数(符号→.eh_frame FDE→call 目标推断), 兜底 ELF 入口")
+@click.option("--input", "input_text", default=None, help="注入的源字符串内容(默认 'A'*2*capacity)")
+@click.option("--input-len", "input_len", type=int, default=None, help="注入 'A'*N")
+@click.option("--capacity", type=int, default=None, help="缓冲区容量, 默认取静态分析结果")
+@click.option("--against", "patched_elf", default=None, type=click.Path(exists=True),
+              help="对照补丁后 ELF, 用于给出「漏洞真实 → 补丁阻断」的结论")
+@click.option("--max-insns", "max_insns", type=int, default=200000, show_default=True)
+@click.option("--assume-noop", is_flag=True,
+              help="未知导入函数按「返回 0」放行(近似模式, 结论会标记 approximated)")
+@click.option("--libc", "libc_path", default=None, type=click.Path(exists=True),
+              help="装载真实 libc (推荐 musl 的 libc.musl-x86_64.so.1); 给了就跑真库代码, 不再用内置语义")
+@click.option("--output", "-o", type=click.Path(), default=None, help="JSON 输出路径")
+def prove(elf: str, func_name: str, call_addr: str | None, entry: str | None,
+          input_text: str | None, input_len: int | None, capacity: int | None,
+          patched_elf: str | None, max_insns: int, assume_noop: bool,
+          libc_path: str | None, output: str | None) -> None:
+    """把一个静态判断变成可观测证据.
+
+    判定只看一件事: 保存的返回地址 [rbp+8] 有没有被写坏. 写坏了 → vulnerable,
+    正常跑到哨兵 → safe, 没跑到危险调用就停了 → inconclusive.
+    """
+    # unicorn 只在 prove 里需要, 按需导入: 没装也不影响其余子命令
+    try:
+        from .emulate import ElfEmulator, EmulationError
+    except ImportError:
+        click.echo("[!] prove 需要 unicorn: pip install unicorn", err=True)
+        sys.exit(1)
+
+    try:
+        info, pltmap, result = _load_callsites(elf)
+    except UnsupportedArchError as e:
+        click.echo(f"[!] {e}", err=True)
+        sys.exit(1)
+
+    if info.arch != "x86-64":
+        click.echo(f"[!] prove 目前只支持 x86-64 (当前 {info.arch}); "
+                   "补丁链路本身也只处理 E8 rel32", err=True)
+        sys.exit(1)
+
+    if info.e_type != "executable" and entry is None:
+        # PIE 已支持: 装载时统一加 load bias, 这里只提示入口是相对偏移
+        click.echo(f"[i] {info.e_type}: 地址按相对偏移处理, 装载时自动加 load bias; "
+                   "入口默认取调用点所在函数(可用 --entry 覆盖)")
+
+    if call_addr:
+        addr = _parse_addr(call_addr)
+        cs = next((c for c in result.call_sites if c.address == addr), None)
+        if cs is None:
+            click.echo(f"[!] {call_addr} 处没有 call 指令", err=True)
+            sys.exit(1)
+    else:
+        cs = next((c for c in result.call_sites if c.target_func == func_name), None)
+        if cs is None:
+            click.echo(f"[!] 找不到 {func_name} 调用点; 先跑 analyze 看看解析结果", err=True)
+            sys.exit(1)
+
+    cap = capacity if capacity is not None else cs.stack_capacity
+    if input_text is not None:
+        payload = input_text.encode("utf-8", "replace")
+    else:
+        n = input_len if input_len is not None else ((cap * 2) if cap else 64)
+        payload = b"A" * max(1, n)
+
+    if entry:
+        start = _parse_addr(entry)
+    else:
+        targets = [c.target_addr for c in result.call_sites if c.target_addr]
+        start = _enclosing_func(elf, cs.address, targets)
+        if start is None:
+            start = info.entry
+            click.echo("[i] 未能定位调用点所在函数(无符号/FDE/调用目标), 退回 ELF 入口; "
+                       "若判 inconclusive 请用 --entry 指定函数起始地址")
+        elif start == info.entry:
+            click.echo("[i] 未找到更近的函数起点, 使用 ELF 入口; 若判 inconclusive 请用 --entry")
+
+    def _run(path: str, intercept):
+        emu = ElfEmulator(path, payload, capacity=cap, max_insns=max_insns,
+                          assume_noop=assume_noop, libc_path=libc_path)
+        return emu.run(start, cs.address, func_name, intercept=intercept)
+
+    try:
+        orig = _run(elf, None)
+    except EmulationError as e:
+        click.echo(f"[!] 无法建立执行镜像: {e}", err=True)
+        sys.exit(1)
+
+    patched = None
+    if patched_elf:
+        try:
+            # 补丁后 call 已指向注入的 wrapper, 由 Unicorn 原样执行, 不再替换语义
+            patched = _run(patched_elf, intercept=False)
+        except EmulationError as e:
+            click.echo(f"[!] 补丁后镜像无法执行: {e}", err=True)
+            sys.exit(1)
+
+    report = _header(info)
+    report["cmd"] = "prove"
+    report["function"] = func_name
+    report["call_site"] = hex(cs.address)
+    report["entry"] = hex(start)
+    report["capacity"] = cap
+    report["original"] = orig.as_dict()
+    if patched is not None:
+        report["patched"] = patched.as_dict()
+        report["fixed"] = orig.verdict == "vulnerable" and patched.verdict == "safe"
+    if output:
+        with open(output, "w", encoding="utf-8") as f:
+            json.dump(report, f, indent=2, ensure_ascii=False)
+
+    icon = {"vulnerable": "[✗]", "safe": "[✓]", "inconclusive": "[?]"}
+
+    def _line(tag: str, r) -> None:
+        click.echo(f"{icon.get(r.verdict, '[?]')} {tag}: {r.verdict} — {r.reason}")
+        approx = (f" [近似: {', '.join(r.assumed_imports)}]"
+                  if getattr(r, "approximated", False) else "")
+        click.echo(f"      返回地址槽 {hex(r.return_address_slot) if r.return_address_slot else '未捕获'}"
+                   f" 覆盖={r.return_address_overwritten}"
+                   f" 写入={r.bytes_written}B (超容量 {r.bytes_past_capacity}B)"
+                   f" 指令={r.instructions} 停止={r.stopped_at}{approx}")
+
+    click.echo(f"[*] {Path(elf).name}  {func_name} @ {hex(cs.address)}  "
+               f"容量={cap if cap else 'unknown'}  输入={len(payload)}B  入口={hex(start)}")
+    _line("原版  ", orig)
+    if patched is not None:
+        _line("补丁后", patched)
+        click.echo("[✓] 结论: 漏洞真实存在, 且补丁已阻断" if report["fixed"]
+                   else "[?] 结论: 未能形成「漏洞→已修复」的完整证据链")
+    elif orig.verdict == "vulnerable":
+        click.echo("[!] 该输入已覆盖返回地址 —— 可用同一输入对补丁后文件跑 --against 做对照")
+    if output:
+        click.echo(f"[✓] 报告: {output}")
+
+
 if __name__ == "__main__":
     main()

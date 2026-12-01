@@ -14,6 +14,97 @@
 | `dilipa verify <原文件> <补丁文件>` | 差分验证: 指令数/字节差异/危险调用变化 (自动识别 `--detour` 跳板与 `--guard` wrapper, 含 3 项 wrapper 断言) | `verify-report.json` |
 | `dilipa space <elf>` | 列出可注入代码的已加载空隙 (code cave) —— `--detour` 的前置检查 | 终端清单, 可选 JSON |
 | `dilipa audit <elf>` | 只读加固体检: PIE/NX/RELRO/Canary + 危险函数 FORTIFY 覆盖 (裸 vs `*_chk`), **不写盘** | 终端摘要, 可选 JSON |
+| `dilipa prove <elf> [--against 补丁后]` | Unicorn 具体执行: 以受控输入从函数入口跑, 看**函数返回地址栈槽**是否被覆盖 —— 把「有漏洞」从判断变成证据; 支持 PIE (自动加 load bias + 自行重定位) | 终端结论, 可选 JSON |
+
+## 动态验证 `prove`
+
+静态分析说「这里有个 `strcpy`, 容量 64」只是判断; `prove` 把它变成证据 —— 用 Unicorn
+把 ELF 按 vaddr 装载, 从函数入口跑一个受控输入, 只看一件事: **函数的返回地址栈槽
+有没有被写坏**.
+
+关于「伪造的入口栈槽」: prove 以调用点所在函数为起点, 入口返回地址是我们放的哨兵,
+这等价于 SysV ABI 里 `call` 刚执行完的状态(搭测试床), 不是伪造漏洞证据。但它只证明
+「一旦执行到这里, 该输入会覆盖返回地址」, **不证明该输入能从真实入口到达此处** ——
+可达性需另行论证。栈槽位置也不依赖 RBP: `-O2` 省略帧指针后 RBP 是通用寄存器,
+所以判定以我们布置的入口栈槽为准, RBP 仅在落在栈区时作候选。
+
+```bash
+# 原版: 200 字节输入 → vulnerable (写入 201B, 超容量 137B, ret 后控制流被劫持)
+python -m dilipa prove guard-target.elf --input-len 200
+
+# 补丁后对照 → safe (写入 64B, 不越界) → 结论「漏洞真实存在, 且补丁已阻断」
+python -m dilipa prove guard-target.elf --input-len 200 --against guarded.elf
+```
+
+判定口径只有三档: `vulnerable` / `safe` / `inconclusive`。跑到危险调用前就停、
+指令数超限、或遇到白名单外的导入函数, 一律 `inconclusive` —— **不猜**。
+
+### PIE / 真实二进制
+
+`ET_DYN` 装载时统一加 `load bias`, 并按 `.rela.dyn` / `.rela.plt` 自行重定位
+(`RELATIVE` 写 `bias+addend`; 已定义符号写 `bias+st_value`; 未解析导入指向**假导入桩**,
+由代码钩子接管), 因此 `-fno-plt` / musl 的 `call qword ptr [rip+got]` 形态也能跑。
+
+执行起点不用手填: 依次尝试 **函数符号 → `.eh_frame` FDE 区间 → call 目标**, 都没有才退回 ELF 入口
+(被 strip 的真实二进制靠 FDE 定位, 实测 Alpine coreutils 1377 个 FDE 可正常使用)。
+
+```bash
+# 真实 PIE 二进制: 从包含该调用的函数起跑
+python -m dilipa prove coreutils --at 0x1fbf4 --capacity 64 --input-len 200 --assume-noop
+```
+
+`--assume-noop` 是**显式近似模式**: 未模拟的库函数按「返回 0」放行, 结论里会标
+`approximated: true` 和具体函数名; 近似模式下即使没覆盖返回地址也**不会判 safe**
+(可能被未模拟的依赖掩盖), 只报 `inconclusive`。
+
+限制: 仅 x86-64; 不跑 ld.so (重定位自己做); 导入函数白名单见
+[emulate.py](dilipa/emulate.py) 顶部常量.
+
+### 装载真实 libc（根治库函数覆盖度）
+
+白名单终究有限。加 `--libc` 把**真 musl libc** 一起装进 Unicorn, 让 `strcpy`/`sprintf`/
+`mempcpy` 这些跑**真实代码**, 而不是我们的 C 模型:
+
+```bash
+# musl 取自 Alpine 官方源 musl-*.apk 里的 lib/libc.musl-x86_64.so.1
+python -m dilipa prove guard-target.elf --input-len 200 --libc libc.musl-x86_64.so.1
+```
+
+实现见 [loader.py](dilipa/loader.py): 多对象装载、按 `主程序 → libc` 顺序查符号、
+`RELATIVE`/`GLOB_DAT`/`JUMP_SLOT` 重定位。选 musl 而非 glibc 是因为 glibc 的 `libc.so`
+依赖 `ld.so` 的 `_rtld_global`, 单独装载会崩; musl 的 ldso 就是 libc.so 自身。
+不跑 `__libc_start_main`, 不初始化 libc 全局状态; 报告里带 `real_libc` 字段供甄别。
+
+两个装载细节容易踩坑, 已处理:
+- **`.relr.dyn`(SHT_RELR)**: Alpine 和新版 GNU ld 默认开 `--pack-relative-relocs`,
+  相对重定位不再进 `.rela.dyn`. 只处理 `SHT_RELA` 会导致**所有全局指针停在裸偏移**上,
+  一解引用就跳到 `0x9xxxx`. 见 `loader.apply_relr()`.
+- **`SHT_NOBITS`(.bss)**: 必须保持零, 若按 `sh_offset` 从文件拷贝, 会把后续节的字节灌进来.
+
+### 判定只认证据
+
+`vulnerable` 必须满足下列之一, 否则一律 `inconclusive`:
+1. 写入区间覆盖了函数返回地址栈槽;
+2. 返回地址槽的值被改写(与哨兵不同), 随后取指失败;
+3. 取指失败时的 PC 完全由输入字节构成;
+4. 栈金丝雀被写坏, 触发 `__stack_chk_fail`。
+
+「取指到未映射地址」本身**不算**漏洞 —— 空调用/坏函数指针也会这样。实测中这一条
+把 Alpine coreutils `0x4348c` 的 sprintf 从误判拉回 inconclusive (当时 RIP=0xfaa,
+返回地址槽仍是哨兵, 栈上没有输入字节)。
+
+实测 (Alpine 3.20 coreutils, musl + PIE + `-fno-plt`, 55 处裸危险调用):
+
+| 模式 | safe | vulnerable | inconclusive |
+|------|------|-----------|--------------|
+| 内置语义白名单 | 1 | 0 | 54 |
+| 真 musl libc | 6 | 0 | 49 |
+| **真 musl + RELR/.bss 修复** | **10** | 0 | 45 |
+
+10 处 safe 都是**零近似**完整执行(`assumed_imports` 为空), 即从函数入口到返回全程跑的是
+真实 musl 代码。剩余 45 处的原因: 未执行到调用点 24 / libc 内部 stdio 写 10 /
+输入派生的坏指针 4 / syscall 类 3 / 其他 4。主因是未跑 `__libc_start_main`,
+stdio 与部分全局状态没有完成初始化。
 
 ## 快速开始
 
