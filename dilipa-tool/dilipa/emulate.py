@@ -120,6 +120,8 @@ class RunResult:
     real_libc: Optional[str] = None
     libc_init: str = "none"
     call_regs: Optional[dict] = None
+    sensitive_overwrites: Optional[dict] = None   # {kind: count} 敏感区域被写
+    sensitive_details: Optional[list] = None      # [(addr_hex, kind)] 具体地址
 
     def as_dict(self) -> dict:
         return {
@@ -142,6 +144,8 @@ class RunResult:
             "real_libc": self.real_libc,
             "libc_init": self.libc_init,
             "call_regs": self.call_regs,
+            "sensitive_overwrites": self.sensitive_overwrites,
+            "sensitive_details": self.sensitive_details,
         }
 
 
@@ -215,6 +219,7 @@ class ElfEmulator:
                 if not sec["sh_size"] or not sec["sh_addr"]:
                     continue
                 secs.append({
+                    "name": sec.name,
                     "addr": int(sec["sh_addr"]),
                     "size": int(sec["sh_size"]),
                     "off": int(sec["sh_offset"]),
@@ -227,6 +232,42 @@ class ElfEmulator:
                 continue
             out.append(s)
         return out
+
+    # 命名约定 → 敏感 kind
+    _SENSITIVE_NAMES: dict[str, str] = {
+        ".got":          "GOT",
+        ".got.plt":      "GOT",
+        ".fini_array":   "fini_array",
+        ".init_array":   "init_array",
+        ".rodata":       "rodata",
+        ".eh_frame_hdr": "eh_frame",
+    }
+
+    def _sensitive_regions(self) -> list[tuple[int, int, str]]:
+        """返回主程序镜像中按 vaddr(+bias) 就位后需要保护的敏感内存区域.
+
+        kind 取值:
+          GOT          — 全局偏移表 / PLT GOT (任意写 GOT 可劫持控制流)
+          fini_array   — 函数析构数组 (覆盖后 exit 时可劫持)
+          init_array   — 函数构造数组 (覆盖后可能有影响, 但通常漏洞场景少)
+          rodata       — 只读数据段 (被写说明攻击者突破了 W^X)
+        """
+        regions: list[tuple[int, int, str]] = []
+        try:
+            with self.path.open("rb") as f:
+                elf = ELFFile(f)
+                for sec in elf.iter_sections():
+                    kind = self._SENSITIVE_NAMES.get(sec.name)
+                    if kind is None:
+                        continue
+                    size = int(sec["sh_size"])
+                    if size == 0:
+                        continue
+                    addr = self.bias + int(sec["sh_addr"])
+                    regions.append((addr, size, kind))
+        except Exception:
+            pass   # 敏感区域拿不到不影响核心功能, 降级跳过
+        return regions
 
     def _page_ranges(self, secs) -> list[tuple[int, int]]:
         ranges = []
@@ -1008,6 +1049,29 @@ class ElfEmulator:
                       libc_init=self.libc_init,
                       call_regs={k: hex(v) for k, v in self.call_regs.items()} or None)
 
+        # ── 敏感区域被写检测 ─────────────────────────────────
+        sensitive_regions = self._sensitive_regions()
+        overwrite_by_kind: dict[str, int] = {}
+        overwrite_details: list[tuple[str, str]] = []
+        for reg_start, reg_size, kind in sensitive_regions:
+            reg_end = reg_start + reg_size
+            for w in self._writes:
+                if w.start >= reg_end or w.start + w.size <= reg_start:
+                    continue
+                overwrite_by_kind[kind] = overwrite_by_kind.get(kind, 0) + 1
+                # 记录第一个重叠位置 + kind
+                ov_start = max(w.start, reg_start)
+                overwrite_details.append((hex(ov_start), kind))
+                break   # 同区域同 kind 只记一次
+
+        sensitive_hit = bool(overwrite_by_kind)
+        sensitive_overwrites_field = overwrite_by_kind if sensitive_hit else None
+        sensitive_details_field = overwrite_details if sensitive_hit else None
+
+        # 把敏感结果合并进 common (RunResult dataclass 接受关键字参数)
+        common["sensitive_overwrites"] = sensitive_overwrites_field
+        common["sensitive_details"] = sensitive_details_field
+
         if self._canary_bad:
             return RunResult("vulnerable", "栈保护金丝雀被写坏, 触发 __stack_chk_fail",
                              return_address_overwritten=False, canary_corrupted=True,
@@ -1016,6 +1080,12 @@ class ElfEmulator:
         if overwritten:
             return RunResult("vulnerable", "写入覆盖了函数返回地址栈槽",
                              return_address_overwritten=True, **common)
+
+        if sensitive_hit:
+            kinds = ", ".join(f"{k}×{v}" for k, v in overwrite_by_kind.items())
+            return RunResult("vulnerable",
+                             f"敏感内存区域被写: {kinds} —— 存在任意写/控制流劫持",
+                             return_address_overwritten=False, **common)
 
         if self._stop_reason == f"uc-error:{UC_ERR_FETCH_UNMAPPED}":
             # 取指失败 ≠ 控制流劫持: 空调用、坏函数指针也会这样.

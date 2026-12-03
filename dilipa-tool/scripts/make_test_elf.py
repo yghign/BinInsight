@@ -123,8 +123,12 @@ def make_danger_fixture(out_path: str) -> None:
     text += b"\x48\x8d\x7d\xc0" + b"\x48\x8d\x75\xa0" + b"\x48\xc7\xc0\x40\x00\x00\x00" + b"\xe8\x00\x00\x00\x00"
     # 第 5 个: stpcpy → 9
     text += b"\x48\x8d\x7d\xc0" + b"\xe8\x00\x00\x00\x00"
-    # 第 6 个: snprintf → lea rdi + lea rsi + mov rax,0x20 + call = 20
-    text += b"\x48\x8d\x7d\xc0" + b"\x48\x8d\x75\xa0" + b"\x48\xc7\xc0\x20\x00\x00\x00" + b"\xe8\x00\x00\x00\x00"
+    # 第 6 个: snprintf(buf, 0x20, fmtstr)
+    # rdi=buf (prove 会覆盖), rsi=0x20 (capacity), rdx=fmtstr (prove 用 --input-reg rdx 覆盖)
+    text += b"\x48\x8d\x7d\xc0"              # lea rdi, [rbp-0x40]  (buf)
+    text += b"\x48\xc7\xc6\x20\x00\x00\x00"  # mov rsi, 0x20        (capacity)
+    text += b"\x48\x8d\x55\xa0"              # lea rdx, [rbp-0x60]  (fmtstr, prove 覆盖)
+    text += b"\xe8\x00\x00\x00\x00"          # call rel32  (4+7+4+5=20 bytes)
 
     text += b"\x48\x83\xc4\x80"        # add rsp, 0x80
     text += b"\x5d"                    # pop rbp

@@ -1047,6 +1047,9 @@ def _enclosing_func(elf_path: str, addr: int, call_targets=()) -> int | None:
               help="执行起点(hex); 默认取调用点所在函数(符号→.eh_frame FDE→call 目标推断), 兜底 ELF 入口")
 @click.option("--input", "input_text", default=None, help="注入的源字符串内容(默认 'A'*2*capacity)")
 @click.option("--input-len", "input_len", type=int, default=None, help="注入 'A'*N")
+@click.option("--input-hex", "input_hex", default=None, help="注入 hex 字节串, 例如 '414141253130246c78256e' (优先于 --input/--input-len)")
+@click.option("--input-reg", "input_reg", default="rsi", show_default=True,
+              help="payload 注入到哪个寄存器 (rsi=strcpy/src, rdx=snprintf/printf format)")
 @click.option("--capacity", type=int, default=None, help="缓冲区容量, 默认取静态分析结果")
 @click.option("--against", "patched_elf", default=None, type=click.Path(exists=True),
               help="对照补丁后 ELF, 用于给出「漏洞真实 → 补丁阻断」的结论")
@@ -1059,7 +1062,9 @@ def _enclosing_func(elf_path: str, addr: int, call_targets=()) -> int | None:
               help="尝试用 __libc_start_main 完成 libc 初始化(TLS/stdio/init_array); 失败会自动退回最小初始化")
 @click.option("--output", "-o", type=click.Path(), default=None, help="JSON 输出路径")
 def prove(elf: str, func_name: str, call_addr: str | None, entry: str | None,
-          input_text: str | None, input_len: int | None, capacity: int | None,
+          input_text: str | None, input_len: int | None, input_hex: str | None,
+          input_reg: str,
+          capacity: int | None,
           patched_elf: str | None, max_insns: int, assume_noop: bool,
           libc_path: str | None, init_libc: bool, output: str | None) -> None:
     """把一个静态判断变成可观测证据.
@@ -1103,7 +1108,13 @@ def prove(elf: str, func_name: str, call_addr: str | None, entry: str | None,
             sys.exit(1)
 
     cap = capacity if capacity is not None else cs.stack_capacity
-    if input_text is not None:
+    if input_hex is not None:
+        try:
+            payload = bytes.fromhex(input_hex.strip())
+        except ValueError as e:
+            click.echo(f"[!] --input-hex 解析失败: {e}", err=True)
+            sys.exit(1)
+    elif input_text is not None:
         payload = input_text.encode("utf-8", "replace")
     else:
         n = input_len if input_len is not None else ((cap * 2) if cap else 64)
@@ -1125,7 +1136,7 @@ def prove(elf: str, func_name: str, call_addr: str | None, entry: str | None,
         emu = ElfEmulator(path, payload, capacity=cap, max_insns=max_insns,
                           assume_noop=assume_noop, libc_path=libc_path,
                           init_libc=init_libc)
-        return emu.run(start, cs.address, func_name, intercept=intercept)
+        return emu.run(start, cs.address, func_name, intercept=intercept, input_reg=input_reg)
 
     try:
         orig = _run(elf, None)
