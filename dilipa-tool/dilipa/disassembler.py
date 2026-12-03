@@ -27,7 +27,7 @@ from capstone import (
     CS_ARCH_MIPS, CS_MODE_MIPS32, CS_MODE_MIPS64,
 )
 
-from .danger_funcs import DANGER_NAMES, safe_replace, cwe_of
+from .danger_funcs import DANGER_NAMES, safe_replace, cwe_of, category_of, is_prove_supported
 from .pltmap import PltMap
 from .stackframe import analyze_frames
 
@@ -73,6 +73,8 @@ class CallSite:
     capacity_source: Optional[str] = None   # 'heuristic'（静态分析）/ 'manual'（--capacity 覆盖）
     capacity_confident: bool = False        # 容量是否可静态确认（--guard 用它决定能否注入）
     capacity_reason: Optional[str] = None   # 不可确认时的原因: dst-not-stack / capacity-unknown / capacity-inconsistent
+    category: str = "其他"                 # 所属类别: 无界拷贝 / 格式化字符串 / 命令注入 / ...
+    prove_supported: bool = False          # prove 能否动态验证 (缓冲区溢出覆盖返回地址)
 
 
 @dataclass
@@ -222,6 +224,8 @@ def disassemble(
                 capacity_source=cap_source,
                 capacity_confident=cap_confident,
                 capacity_reason=cap_reason,
+                category=category_of(func_name) if danger else "其他",
+                prove_supported=is_prove_supported(func_name) if danger else False,
             )
         )
 
@@ -335,6 +339,8 @@ def call_sites_to_dicts(sites: Iterable[CallSite]) -> list[dict]:
             "is_dangerous": s.is_dangerous,
             "safe_alt": s.safe_alt,
             "cwe": s.cwe,
+            "category": s.category,
+            "prove_supported": s.prove_supported,
             "frame_size": s.frame_size,
             "stack_capacity": s.stack_capacity,
             "risk_level": s.risk_level,

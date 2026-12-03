@@ -199,9 +199,19 @@ class DilipaApp(tk.Tk):
             return
 
         if info.text_offset is None:
-            self.after(0, lambda: messagebox.showwarning(
-                "无 .text 段", f"{Path(elf_path).name} 不含 .text 段, 无法反汇编"
+            # 诊断: 到底是 ET_EXEC 无 section header, 还是真的缺 .text
+            kind = info.e_type
+            if len(info.sections) <= 2:
+                detail = (f"\n\n诊断: {kind}, 仅 {len(info.sections)} 个 section header.\n"
+                          f"可能是裁剪过度 / 非标准 ELF / 编译工具链问题.\n"
+                          f"建议: 先用 samples/test-minimal.elf 验证工具流程.")
+            else:
+                detail = f"\n\n诊断: 共有 {len(info.sections)} 个 section, 但 none 名为 .text."
+            self.after(0, lambda detail=detail: messagebox.showwarning(
+                "无 .text 段", f"{Path(elf_path).name} 不含 .text 段, 无法反汇编{detail}"
             ))
+            self.after(0, lambda: self._status_var.set(
+                f"⚠ {Path(elf_path).name}: 无 .text 段 ({kind})"))
             return
 
         try:
