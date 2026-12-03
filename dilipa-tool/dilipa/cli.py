@@ -1060,13 +1060,16 @@ def _enclosing_func(elf_path: str, addr: int, call_targets=()) -> int | None:
               help="装载真实 libc (推荐 musl 的 libc.musl-x86_64.so.1); 给了就跑真库代码, 不再用内置语义")
 @click.option("--init-libc", "init_libc", is_flag=True,
               help="尝试用 __libc_start_main 完成 libc 初始化(TLS/stdio/init_array); 失败会自动退回最小初始化")
+@click.option("--dump-stack", is_flag=True,
+              help="在 callsite 前 dump 栈内容 (调试格式化串漏洞, 输出每个 slot 值 + 敏感区域命中)")
 @click.option("--output", "-o", type=click.Path(), default=None, help="JSON 输出路径")
 def prove(elf: str, func_name: str, call_addr: str | None, entry: str | None,
           input_text: str | None, input_len: int | None, input_hex: str | None,
           input_reg: str,
           capacity: int | None,
           patched_elf: str | None, max_insns: int, assume_noop: bool,
-          libc_path: str | None, init_libc: bool, output: str | None) -> None:
+          libc_path: str | None, init_libc: bool, dump_stack: bool,
+          output: str | None) -> None:
     """把一个静态判断变成可观测证据.
 
     判定只看一件事: 保存的返回地址 [rbp+8] 有没有被写坏. 写坏了 → vulnerable,
@@ -1135,7 +1138,7 @@ def prove(elf: str, func_name: str, call_addr: str | None, entry: str | None,
     def _run(path: str, intercept):
         emu = ElfEmulator(path, payload, capacity=cap, max_insns=max_insns,
                           assume_noop=assume_noop, libc_path=libc_path,
-                          init_libc=init_libc)
+                          init_libc=init_libc, dump_stack=dump_stack)
         return emu.run(start, cs.address, func_name, intercept=intercept, input_reg=input_reg)
 
     try:

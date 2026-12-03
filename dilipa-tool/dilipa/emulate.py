@@ -163,7 +163,8 @@ class ElfEmulator:
 
     def __init__(self, path: str | Path, input_bytes: bytes, capacity: Optional[int] = None,
                  max_insns: int = 200000, assume_noop: bool = False,
-                 libc_path: Optional[str] = None, init_libc: bool = False):
+                 libc_path: Optional[str] = None, init_libc: bool = False,
+                 dump_stack: bool = False):
         self.path = Path(path)
         self.blob = self.path.read_bytes()
         self.input_bytes = input_bytes
@@ -172,6 +173,7 @@ class ElfEmulator:
         self.assume_noop = assume_noop
         self.libc_path = libc_path
         self.init_libc = init_libc      # 是否尝试完整 __libc_start_main 初始化
+        self.dump_stack = dump_stack    # True → callsite 前 dump 栈内容 + 敏感区域命中
         self.libc = None                    # SharedObject | None
         self.libc_symbols: dict[str, int] = {}
         self.main_exports: dict[str, int] = {}
@@ -843,6 +845,7 @@ class ElfEmulator:
         uc.reg_write(reg, SCRATCH_SRC)
 
         self._intercept = intercept
+
         self._callsite = self.bias + callsite
         start = self.bias + entry
 
@@ -858,6 +861,10 @@ class ElfEmulator:
                 return
 
             if address == self._callsite:
+                # 在 callsite 触发前动态往栈上塞 GOT 地址 —— 确保不被之前的初始化覆盖
+                rsp_at_call = uc_.reg_read(UC_X86_REG_RSP)
+                self._seed_stack_for_rodata(uc_, rsp_at_call)
+
                 self.call_regs = {
                     "rdi": uc_.reg_read(UC_X86_REG_RDI),
                     "rsi": uc_.reg_read(UC_X86_REG_RSI),
@@ -873,8 +880,10 @@ class ElfEmulator:
                     self._saved_ra = struct.unpack("<Q", uc_.mem_read(self._slot, 8))[0]
                 except UcError:
                     self._saved_ra = None
+                if self.dump_stack:
+                    self._dump_stack_here(uc_, func_name)
                 if not self._intercept:
-                    return           # 让补丁后的 wrapper 自己跑
+                    return
                 self._dispatch(uc_, func_name, address, size)
                 return
 
@@ -890,7 +899,6 @@ class ElfEmulator:
             self._writes.append(_Write(address, size))
 
         def _on_unmapped_write(uc_, _access, address, size, _value, _ud):
-            # 立刻停下并记录「写到哪、从哪条指令写的」——比笼统的 uc-error 可诊断得多
             pc = uc_.reg_read(UC_X86_REG_RIP)
             self._stop_reason = f"unmapped-write:{hex(address)}@{hex(pc)}"
             uc_.emu_stop()
@@ -915,7 +923,6 @@ class ElfEmulator:
             except UcError:
                 pass
 
-        # emu_start 的 until 地址不触发 code hook, 需在返回后补判「停在哨兵」
         if self._stop_reason == "unknown":
             try:
                 if uc.reg_read(UC_X86_REG_RIP) == TRAP_ADDR:
@@ -924,6 +931,49 @@ class ElfEmulator:
                 pass
 
         return self._verdict()
+
+    def _seed_stack_for_rodata(self, uc: "Uc", rsp: int) -> None:
+        """往栈上几个 slot 塞 GOT / .fini_array 地址 —— 供格式化串 %N$hn 精准命中敏感区域.
+
+        位置选择: rsp+0x10 + i*8 = slot 2+
+          [ 0] rsp+0x00 = 即将被 call push rip 覆盖的位置
+          [ 1] rsp+0x08 = call 后的 slot 0 (返回地址, 不可控)
+          [ 2] rsp+0x10 = call 后的 slot 1 (栈上原有数据)
+          [ 3] rsp+0x18 = call 后的 slot 2
+          [ 4] rsp+0x20 = call 后的 slot 3
+          [ 5] rsp+0x28 = call 后的 slot 4  ← 塞 GOT → %5$hn 精准命中 (5-1=4)
+          [ 6] rsp+0x30 = call 后的 slot 5  ← 塞 GOT → %6$hn 精准命中
+
+        偏移量 +1 是因为 call 指令会 push rip, 导致格式化串的 N$ 索引相比
+        hook 触发时的 rsp 位移 +1.
+        """
+        regions = self._sensitive_regions()
+        if not regions:
+            return
+
+        target_addrs: list[int] = []
+        for start, size, kind in regions:
+            if kind == "GOT":
+                target_addrs.append(start + 0)
+                if size >= 16: target_addrs.append(start + 8)
+                if size >= 24: target_addrs.append(start + 16)
+            elif kind == "fini_array":
+                target_addrs.append(start)
+            elif kind == "rodata":
+                target_addrs.append(start + 0x100)
+
+        for i, addr in enumerate(target_addrs[:8]):
+            # call push rip 会让 rsp-8, 所以往 rsp+0x10+i*8 塞 → call 后 = slot 2+i
+            # 格式化串 N$ 索引: N = slot + 1 = i + 3
+            slot_off = 0x10 + i * 8
+            slot_addr = rsp + slot_off
+            uc.mem_write(slot_addr, struct.pack("<Q", addr))
+
+        if True:
+            n_hits = len(target_addrs[:8])
+            n_start = 3   # 第 0 个 → call 后 slot 3 (索引 4 → %4$hn)
+            seed_str = ", ".join(f"%{n_start+i}$hn→0x{a:x}" for i, a in enumerate(target_addrs[:8]))
+            print(f"  [info] 栈 seed: {seed_str}")
 
     def _emu_pure(self, uc: Uc, name: str) -> None:
         """只读比较类函数: 不写内存, 只影响 rax."""
@@ -1011,6 +1061,40 @@ class ElfEmulator:
         else:
             self._ret_from_import(uc)
 
+    # ── 栈 dump (调试格式化串等漏洞时用) ──
+    def _dump_stack_here(self, uc_, func_name: str) -> None:
+        """callsite 前打印栈内容: slot 索引 + 值 + 是否命中敏感区域 / libc.
+
+        slot 0 = rsp (即将被 call push rip 覆盖)
+        slot 1 = 返回地址 (TRAP_ADDR)
+        slot 2+ = 栈上数据 / 格式化串后续参数 (这是 %N$n 可选的目标)
+        """
+        rsp = self.call_regs["rsp"]
+        rbp = self.call_regs["rbp"]
+        regions = self._sensitive_regions()
+        print(f"\n  ── [debug] callsite dump for {func_name} ──")
+        print(f"    rsp=0x{rsp:x}  rbp=0x{rbp:x}")
+        print(f"    rdi=0x{self.call_regs['rdi']:x}  rsi=0x{self.call_regs['rsi']:x}"
+              f"  rdx=0x{self.call_regs['rdx']:x}")
+        for i in range(24):
+            slot_addr = rsp + i * 8
+            try:
+                val = struct.unpack("<Q", uc_.mem_read(slot_addr, 8))[0]
+            except UcError:
+                print(f"    [{i:2d}] 0x{slot_addr:x}: <unreadable>"); continue
+            tags = []
+            for start, size, kind in regions:
+                if start <= val < start + size:
+                    tags.append(kind)
+            if self.libc is not None:
+                libc_start = self.libc.bias
+                libc_end = libc_start + len(self.libc.blob)
+                if libc_start <= val < libc_end:
+                    tags.append(f"libc@{hex(libc_start)}")
+            tag_str = f" ← [{', '.join(tags)}]" if tags else ""
+            print(f"    [{i:2d}] 0x{slot_addr:x}: 0x{val:016x}{tag_str}")
+        print(f"  ── [/debug] ──\n")
+
     def _verdict(self) -> RunResult:
         # 返回地址槽: 首选伪造的入口栈槽(与帧指针无关, -O2 省略 rbp 时也成立);
         # 若 rbp 恰好落在栈区, 再把它也算作候选(带帧指针的代码更精确).
@@ -1059,10 +1143,9 @@ class ElfEmulator:
                 if w.start >= reg_end or w.start + w.size <= reg_start:
                     continue
                 overwrite_by_kind[kind] = overwrite_by_kind.get(kind, 0) + 1
-                # 记录第一个重叠位置 + kind
                 ov_start = max(w.start, reg_start)
                 overwrite_details.append((hex(ov_start), kind))
-                break   # 同区域同 kind 只记一次
+                break
 
         sensitive_hit = bool(overwrite_by_kind)
         sensitive_overwrites_field = overwrite_by_kind if sensitive_hit else None
