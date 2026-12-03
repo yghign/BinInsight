@@ -69,11 +69,11 @@ SENTINEL_CANARY = 0x1122334455667788
 
 _MAX_CSTR = 0x2000
 _STR_FUNCS = {"strcpy", "strncpy", "strcat", "stpcpy"}
-_MEM_FUNCS = {"memcpy", "memset", "strlen", "puts", "printf", "putchar", "fputs"}
-# 纯读取比较类: 语义可实现且不影响缓冲区内容
+_MEM_FUNCS = {"memcpy", "memset", "strlen", "puts", "putchar", "fputs"}
 _PURE_FUNCS = {"strcmp", "strncmp", "memcmp", "strchr", "strrchr"}
-# 分配类: 用凹 bump 分配器满足, 避免真实二进制在 malloc 上停摆
 _ALLOC_FUNCS = {"malloc", "calloc", "realloc", "strdup"}
+# 格式化函数: 内置实现支持 %x / %N$hn / %N$n —— 绕过 Alpine musl 的 %n 禁用
+_FMT_FUNCS = {"snprintf", "sprintf", "vsprintf"}
 # 对本问题无副作用的函数: 返回 0 即可(写日志/本地化/退出登记等)
 _BENIGN_FUNCS = {
     "setlocale", "bindtextdomain", "textdomain", "utmpxname", "atexit",
@@ -189,6 +189,7 @@ class ElfEmulator:
         self._saved_ra: Optional[int] = None
         self._dst: Optional[int] = None
         self._entry_ra: Optional[int] = None      # 伪造的入口返回地址槽(栈顶)
+        self._input_reg = None                    # input_reg 对应的 UC_X86_REG_* 值, 供 callsite 重新注入
         self._fault_rip: Optional[int] = None     # 取指失败时的 PC
         self._written_len = 0
         self._stop_reason = "unknown"
@@ -843,6 +844,7 @@ class ElfEmulator:
         if reg is None:
             raise EmulationError(f"不支持的输入寄存器: {input_reg}")
         uc.reg_write(reg, SCRATCH_SRC)
+        self._input_reg = reg   # 保存, 供 callsite hook 里重新注入使用
 
         self._intercept = intercept
 
@@ -864,6 +866,15 @@ class ElfEmulator:
                 # 在 callsite 触发前动态往栈上塞 GOT 地址 —— 确保不被之前的初始化覆盖
                 rsp_at_call = uc_.reg_read(UC_X86_REG_RSP)
                 self._seed_stack_for_rodata(uc_, rsp_at_call)
+
+                # 同时在 call 触发点重新注入 payload 到 input_reg 寄存器 ——
+                # 避免被目标函数之前的指令覆盖掉 (例如 fixture 自己设置 fmtstr 地址)
+                if self._input_reg is not None:
+                    uc_.reg_write(self._input_reg, SCRATCH_SRC)
+                    try:
+                        uc_.mem_write(SCRATCH_SRC, self.input_bytes + b"\x00")
+                    except UcError:
+                        pass
 
                 self.call_regs = {
                     "rdi": uc_.reg_read(UC_X86_REG_RDI),
@@ -1025,6 +1036,145 @@ class ElfEmulator:
             pass
         uc.reg_write(UC_X86_REG_RAX, ptr)
 
+    # ── 格式化函数内置 stub ─────────────────────────────────────────
+    # x86-64 SysV 参数顺序: 1=rdi, 2=rsi, 3=rdx, 4=rcx, 5=r8, 6=r9, ≥7→call后rsp+(N-7)*8
+    def _fmt_arg(self, uc: Uc, idx: int) -> int | None:
+        if idx == 1: return uc.reg_read(UC_X86_REG_RDI)
+        if idx == 2: return uc.reg_read(UC_X86_REG_RSI)
+        if idx == 3: return uc.reg_read(UC_X86_REG_RDX)
+        if idx == 4: return uc.reg_read(UC_X86_REG_RCX)
+        if idx == 5: return uc.reg_read(UC_X86_REG_R8)
+        if idx == 6: return uc.reg_read(UC_X86_REG_R9)
+        if idx >= 7:
+            rsp = uc.reg_read(UC_X86_REG_RSP)
+            off = (idx - 7) * 8
+            try:
+                return struct.unpack("<Q", bytes(uc.mem_read(rsp + off, 8)))[0]
+            except UcError:
+                return None
+        return None
+
+    def _emu_snprintf(self, uc: Uc, name: str) -> None:
+        """极简 snprintf/sprintf stub —— 只实现 %x / %X / %s / %c / %N$hn / %N$n / %%.
+        核心是 %N$hn / %N$n 的写内存语义, 让敏感区域检测能抓到.
+
+        注意: 本函数在 callsite hook 里被调用 —— 此时 call 指令还没执行, rsp 是 call 前值.
+        我们需要先模拟 call 已 push rip (让 rsp -= 8, 写返回地址), 这样后面 _fmt_arg
+        读到的 rsp 是 call 后 rsp (真实函数入口看到的状态)."""
+        # —— 模拟 call 已 push rip ——
+        call_addr = uc.reg_read(UC_X86_REG_RIP)   # 当前 call 指令地址
+        rsp_before = uc.reg_read(UC_X86_REG_RSP)
+        # 返回地址 = call_addr + call 指令长度 (通常 call rel32 是 5 字节)
+        ret_addr = call_addr + 5
+        new_rsp = rsp_before - 8
+        try:
+            uc.mem_write(new_rsp, struct.pack("<Q", ret_addr))
+        except UcError:
+            pass
+        uc.reg_write(UC_X86_REG_RSP, new_rsp)
+        # —— 现在 rsp 是 call 后 rsp ——
+        buf = uc.reg_read(UC_X86_REG_RDI)
+        fmt_ptr = uc.reg_read(UC_X86_REG_RDX) if name != "sprintf" else uc.reg_read(UC_X86_REG_RSI)
+        cap = uc.reg_read(UC_X86_REG_RSI) if name == "snprintf" else 0x1000
+        try:
+            fmt = bytes(uc.mem_read(fmt_ptr, 0x400))
+        except UcError:
+            uc.reg_write(UC_X86_REG_RAX, 0)
+            self._ret_from_import(uc)
+            return
+        if b"\x00" in fmt:
+            fmt = fmt[:fmt.index(b"\x00")]
+
+        out = bytearray()
+        pos = 0
+        n_idx = 1               # 位置参数计数器（不带 $ 的 %x 走这里）
+
+        while pos < len(fmt):
+            c = fmt[pos:pos+1]
+            if c != b"%":
+                out.extend(c); pos += 1; continue
+            pos += 1             # 跳过 %
+            if pos >= len(fmt): break
+            # %%
+            if fmt[pos:pos+1] == b"%":
+                out.append(ord("%")); pos += 1; continue
+
+            # 解析参数索引 N$
+            dollar = -1
+            p = pos
+            while p < len(fmt) and fmt[p:p+1].isdigit():
+                p += 1
+            if p < len(fmt) and fmt[p:p+1] == b"$":
+                dollar = int(fmt[pos:p].decode())
+                pos = p + 1
+
+            # 跳过标志和宽度（忽略）
+            while pos < len(fmt) and fmt[pos:pos+1] in b"-+ 0#":
+                pos += 1
+            while pos < len(fmt) and fmt[pos:pos+1].isdigit():
+                pos += 1
+
+            # %hn / %n
+            is_hn = False
+            if pos + 1 < len(fmt) and fmt[pos:pos+2] == b"hn":
+                is_hn = True; pos += 2
+            elif pos < len(fmt) and fmt[pos:pos+1] == b"n":
+                pos += 1
+            elif pos < len(fmt) and fmt[pos:pos+1] in b"xXsdicuc":
+                spec = fmt[pos:pos+1].decode(); pos += 1
+                idx = dollar if dollar > 0 else n_idx; n_idx += 1
+                val = self._fmt_arg(uc, idx)
+                if val is None: continue
+                if spec in ("x", "X"):
+                    out.extend(format(val & 0xFFFFFFFFFFFFFFFF, "x").encode())
+                elif spec == "d":
+                    out.extend(str(val if val < 0x8000000000000000 else val - 0x10000000000000000).encode())
+                elif spec in ("i", "u", "c"):
+                    if spec == "c": out.append(val & 0xFF)
+                    else: out.extend(str(val).encode())
+                elif spec == "s":
+                    try:
+                        s_ptr = val
+                        s = bytes(uc.mem_read(s_ptr, _MAX_CSTR))
+                        if b"\x00" in s: s = s[:s.index(b"\x00")]
+                        out.extend(s)
+                    except UcError:
+                        pass
+                continue
+            else:
+                # 不认识的格式, 跳过
+                pos += 1
+                continue
+
+            # —— %n 处理 ——
+            idx = dollar if dollar > 0 else n_idx; n_idx += 1
+            addr = self._fmt_arg(uc, idx)
+            written = len(out)
+            if addr is None: continue
+            try:
+                if is_hn:
+                    uc.mem_write(addr, struct.pack("<H", written & 0xFFFF))
+                    self._writes.append(_Write(addr, 2))    # 宿主写入需手动登记
+                else:
+                    uc.mem_write(addr, struct.pack("<Q", written & 0xFFFFFFFFFFFFFFFF))
+                    self._writes.append(_Write(addr, 8))
+            except UcError:
+                pass
+
+        # 输出到 buf (snprintf 截断到 cap)
+        result = bytes(out)
+        if name == "snprintf":
+            result = result[:max(0, cap - 1)] if cap > 0 else b""
+        try:
+            uc.mem_write(buf, result + b"\x00")
+            self._writes.append(_Write(buf, len(result) + 1))
+            self._dst = buf
+            self._written_len = len(result)
+        except UcError:
+            pass
+        uc.reg_write(UC_X86_REG_RAX, len(out))   # snprintf 返回本应写入的长度, 包括被截断的
+        self._ret_from_import(uc)
+
     def _dispatch(self, uc: Uc, name: str, address: int, size: int) -> None:
         """把一个导入函数调用换成内置语义, 然后按 call 语义返回."""
         if name in _STR_FUNCS:
@@ -1035,6 +1185,8 @@ class ElfEmulator:
             self._emu_pure(uc, name)
         elif name in _ALLOC_FUNCS:
             self._emu_alloc(uc, name)
+        elif name in _FMT_FUNCS:
+            self._emu_snprintf(uc, name)
         elif name in _BENIGN_FUNCS:
             uc.reg_write(UC_X86_REG_RAX, 0)
         elif name == "__errno_location":

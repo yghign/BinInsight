@@ -1062,6 +1062,8 @@ def _enclosing_func(elf_path: str, addr: int, call_targets=()) -> int | None:
               help="尝试用 __libc_start_main 完成 libc 初始化(TLS/stdio/init_array); 失败会自动退回最小初始化")
 @click.option("--dump-stack", is_flag=True,
               help="在 callsite 前 dump 栈内容 (调试格式化串漏洞, 输出每个 slot 值 + 敏感区域命中)")
+@click.option("--force-intercept", is_flag=True,
+              help="强制在 callsite 用内置语义替换目标函数调用(即使有 --libc)")
 @click.option("--output", "-o", type=click.Path(), default=None, help="JSON 输出路径")
 def prove(elf: str, func_name: str, call_addr: str | None, entry: str | None,
           input_text: str | None, input_len: int | None, input_hex: str | None,
@@ -1069,6 +1071,7 @@ def prove(elf: str, func_name: str, call_addr: str | None, entry: str | None,
           capacity: int | None,
           patched_elf: str | None, max_insns: int, assume_noop: bool,
           libc_path: str | None, init_libc: bool, dump_stack: bool,
+          force_intercept: bool,
           output: str | None) -> None:
     """把一个静态判断变成可观测证据.
 
@@ -1142,7 +1145,9 @@ def prove(elf: str, func_name: str, call_addr: str | None, entry: str | None,
         return emu.run(start, cs.address, func_name, intercept=intercept, input_reg=input_reg)
 
     try:
-        orig = _run(elf, None)
+        # force_intercept 强制 callsite 用内置语义替换（格式化串漏洞验证场景）
+        orig_intercept = True if force_intercept else None
+        orig = _run(elf, orig_intercept)
     except EmulationError as e:
         click.echo(f"[!] 无法建立执行镜像: {e}", err=True)
         sys.exit(1)
