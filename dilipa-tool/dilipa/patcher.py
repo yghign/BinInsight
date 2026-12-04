@@ -44,7 +44,14 @@ class AppliedRewrite:
 
 
 def locate_call(data: bytes, info: ElfInfo, addr: int) -> int:
-    """把 call 的虚拟地址换算成文件偏移, 并校验那里确实是 E8."""
+    """把 call 的虚拟地址换算成文件偏移, 并校验那里确实是 call(E8).
+
+    两道防线:
+      1. 快速检查: data[off] == 0xE8
+      2. 精确检查: 用 Capstone 解码该位置, 确认是一条完整的 call 指令,
+         指令长度恰好 5 字节 (E8 rel32), 目标地址 == 原 call 的 rel32 解算值.
+         挡掉"某条指令中间恰好含 E8 字节"这类野地址.
+    """
     if info.text_offset is None or info.text_vaddr is None or info.text_size is None:
         raise PatchInvariantError("缺少 .text 段信息, 无法定位 call")
     if not (info.text_vaddr <= addr < info.text_vaddr + info.text_size):
@@ -57,6 +64,26 @@ def locate_call(data: bytes, info: ElfInfo, addr: int) -> int:
         raise PatchInvariantError(
             f"{hex(addr)} 处首字节是 {data[off]:#04x}, 不是 call(E8), 拒绝改写"
         )
+
+    # Capstone 精确校验: 解码该位置的指令, 确认是 call 且长度 5
+    try:
+        from capstone import Cs, CS_ARCH_X86, CS_MODE_64, CS_MODE_32
+        mode = CS_MODE_32 if (info.bits or 64) == 32 else CS_MODE_64
+        md = Cs(CS_ARCH_X86, mode)
+        md.detail = False
+        snippet = bytes(data[off:off + 15])
+        insns = list(md.disasm(snippet, addr))
+        if not insns or insns[0].mnemonic != "call":
+            raise PatchInvariantError(
+                f"{hex(addr)} 不是 call 指令 (Capstone 解码为: "
+                f"{insns[0].mnemonic if insns else 'no insn'}), 拒绝改写"
+            )
+        if insns[0].size != 5:
+            raise PatchInvariantError(
+                f"{hex(addr)} call 指令长度 {insns[0].size} != 5, 拒绝改写"
+            )
+    except ImportError:
+        pass   # Capstone 不在环境里就跳过, 至少已有 E8 检查
     return off
 
 

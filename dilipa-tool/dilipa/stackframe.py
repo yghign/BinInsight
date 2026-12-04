@@ -116,9 +116,13 @@ class X86BufferTracker:
 
     def capacity_for(self, dst_reg: str, frame_size: Optional[int]) -> FrameFact:
         reg = dst_reg.lower()
-        # rdi 的 32 位别名 edi 在 32 位模式下也指第 1 参
-        if reg not in self.reg_off and reg in ("rdi", "edi"):
-            reg = "rdi" if "rdi" in self.reg_off else reg
+        # rdi ↔ edi (第 1 参 64/32 位别名), rsi ↔ esi 同理
+        # 先查本名, 查不到再查别名 —— 不假设调用方一定传 rdi
+        if reg not in self.reg_off:
+            alias = {"rdi": "edi", "edi": "rdi",
+                     "rsi": "esi", "esi": "rsi"}.get(reg)
+            if alias and alias in self.reg_off:
+                reg = alias
 
         if reg in self.reg_off:
             off = self.reg_off[reg]

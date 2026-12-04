@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Optional
 
 from elftools.elf.elffile import ELFFile
 
@@ -42,6 +43,7 @@ FORTIFY_MAP: dict[str, str] = {
 _DANGEROUS_COPY = {f for f in FORTIFY_MAP if f in DANGER_NAMES}
 
 _DF_BIND_NOW = 0x8   # DT_FLAGS 里的 DF_BIND_NOW 位
+_DF_1_NOW    = 0x1   # DT_FLAGS_1 里的 DF_1_NOW 位 (-z now 的另一种标记, 部分工具链用这个)
 _PF_X = 0x1          # PF_X：段可执行
 
 
@@ -55,9 +57,21 @@ def _read_text(path: str) -> bytes:
 
 
 def _hardening(path: str) -> dict:
-    """从 ELF 头/段/动态段判断基础加固（不反汇编）。"""
+    """从 ELF 头/段/动态段判断基础加固（不反汇编）.
+
+    NX 三态 (对齐 checksec):
+      True  → 有 GNU_STACK 且不可执行 (NX 开启)
+      False → 有 GNU_STACK 且可执行 (NX 关闭)
+      None  → 无 GNU_STACK (旧内核/某些链接器, 未知)
+
+    RELRO full 判据三者任一 (对齐 checksec):
+      DT_BIND_NOW tag 存在
+      DT_FLAGS & DF_BIND_NOW
+      DT_FLAGS_1 & DF_1_NOW
+    """
     pie = False
-    nx = True          # 默认认为开启；只有发现「可执行的 GNU_STACK」才判关闭
+    nx: Optional[bool] = None   # 三态
+    nx_seen = False
     relro_seg = False
     bind_now = False
     with open(path, "rb") as f:
@@ -65,8 +79,9 @@ def _hardening(path: str) -> dict:
         pie = str(elf.header.e_type) == "ET_DYN"
         for seg in elf.iter_segments():
             ptype = seg["p_type"]
-            if ptype == "PT_GNU_STACK" and (seg["p_flags"] & _PF_X):
-                nx = False
+            if ptype == "PT_GNU_STACK":
+                nx_seen = True
+                nx = not bool(seg["p_flags"] & _PF_X)
             elif ptype == "PT_GNU_RELRO":
                 relro_seg = True
             elif ptype == "PT_DYNAMIC":
@@ -77,6 +92,13 @@ def _hardening(path: str) -> dict:
                     elif d_tag == "DT_FLAGS":
                         if (getattr(tag.entry, "d_val", 0) or 0) & _DF_BIND_NOW:
                             bind_now = True
+                    elif d_tag == "DT_FLAGS_1":
+                        # DF_1_NOW = 0x1 (对齐 checksec)
+                        if (getattr(tag.entry, "d_val", 0) or 0) & _DF_1_NOW:
+                            bind_now = True
+    if not nx_seen:
+        nx = None   # 无 GNU_STACK → unknown
+
     if relro_seg:
         relro = "full" if bind_now else "partial"
     else:

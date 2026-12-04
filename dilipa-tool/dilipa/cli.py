@@ -531,7 +531,8 @@ def audit(elf: str, output: str | None) -> None:
     h = rep["hardening"]
     f = rep["fortify"]
 
-    def _yn(ok: bool) -> str:
+    def _yn(ok) -> str:
+        if ok is None: return "? 未知"
         return "✓ 是" if ok else "✗ 否"
 
     click.echo(f"[*] {Path(elf).name}   架构 {rep['arch']}/{rep['bits']}位")

@@ -72,8 +72,31 @@ _STR_FUNCS = {"strcpy", "strncpy", "strcat", "stpcpy"}
 _MEM_FUNCS = {"memcpy", "memset", "strlen", "puts", "putchar", "fputs"}
 _PURE_FUNCS = {"strcmp", "strncmp", "memcmp", "strchr", "strrchr"}
 _ALLOC_FUNCS = {"malloc", "calloc", "realloc", "strdup"}
-# 格式化函数: 内置实现支持 %x / %N$hn / %N$n —— 绕过 Alpine musl 的 %n 禁用
 _FMT_FUNCS = {"snprintf", "sprintf", "vsprintf"}
+
+
+def _assumed_return(name: str) -> int:
+    """assume_noop 模式下未知导入的合理返回值 —— 比一律返回 0 更不误导.
+
+    strcmp 返回 0 意味着"两串相等", 程序会走"相等分支", 可能完全绕过我们想观察的路径.
+    malloc 返回 NULL 后调用方若直接解引用会进 invalid mem 访问 → 早早 inconclusive.
+    """
+    cmp_funcs = ("strcmp", "strncmp", "memcmp", "strcasecmp", "strncasecmp")
+    alloc_funcs = ("malloc", "calloc", "realloc", "strdup", "strndup")
+    zero_alloc_funcs = ("calloc",)   # calloc 语义是清零, 近似返回 0 也是安全的
+    io_fail_funcs = ("read", "recv", "recvfrom", "write", "send", "sendto")
+
+    if name in cmp_funcs:
+        return 1 if name != "memcmp" else 1   # "不相等" —— 避免走错分支
+    if name in zero_alloc_funcs:
+        return 0   # calloc 零大小可返回 NULL, 近似无害
+    if name in alloc_funcs:
+        return 0xDEAD0000   # 返回一个非零的假指针, 调用方解引用会进 unmapped → 自然停止
+    if name in io_fail_funcs:
+        return -1 & 0xFFFFFFFFFFFFFFFF   # 64 位 -1 → 调用方走失败分支
+    if name == "strlen":
+        return 0   # 返回 0 比返回 0xDEAD0000 安全 (不会被当作指针解引用)
+    return 0   # 默认 0: puts/printf 等副作用函数, 返回值不重要
 # 对本问题无副作用的函数: 返回 0 即可(写日志/本地化/退出登记等)
 _BENIGN_FUNCS = {
     "setlocale", "bindtextdomain", "textdomain", "utmpxname", "atexit",
@@ -1199,9 +1222,10 @@ class ElfEmulator:
             return
         else:
             if self.assume_noop:
-                # 显式近似模式: 未知导入按「返回 0」放行, 结论会标记 approximated
+                # 显式近似模式: 未知导入按函数语义给合理默认值放行
+                # (strcmp 返回 0 = 相等 会让执行走错分支, malloc 返回 NULL 也会 crash)
                 self.assumed_imports.append(name)
-                uc.reg_write(UC_X86_REG_RAX, 0)
+                uc.reg_write(UC_X86_REG_RAX, _assumed_return(name))
             else:
                 self._stop_reason = f"unsupported-import:{name}"
                 uc.emu_stop()
