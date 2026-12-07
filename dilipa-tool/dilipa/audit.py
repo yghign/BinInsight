@@ -124,12 +124,19 @@ def audit(path: str | Path) -> dict:
     fortify_enabled = any(n.endswith("_chk") for n in names)
 
     # 反汇编统计 call（-fno-plt 的 GOT 间接调用 + .plt.sec thunk 均已由 pltmap 解析）
-    code = _read_text(path)
+    # 覆盖全部可执行段: .init/.fini/.text.unlikely 里的危险调用不能漏, 否则
+    # 「FORTIFY 覆盖」统计会低估, 和 analyze 的口径也不一致.
     call_sites = []
-    if code and info.text_vaddr is not None:
-        res = disassemble(code, info.text_vaddr, info.arch, info.bits,
+    for seg in info.exec_sections:
+        res = disassemble(seg.data, seg.vaddr, info.arch, info.bits,
                           pltmap=pm, endian=info.endian)
-        call_sites = res.call_sites
+        call_sites.extend(res.call_sites)
+    if not info.exec_sections:
+        code = _read_text(path)      # 回退: 无 section 表的样本
+        if code and info.text_vaddr is not None:
+            res = disassemble(code, info.text_vaddr, info.arch, info.bits,
+                              pltmap=pm, endian=info.endian)
+            call_sites = res.call_sites
 
     functions: dict[str, dict] = {}
     dangerous_bare = 0     # 「危险拷贝」子集的裸调用总数（结论用）

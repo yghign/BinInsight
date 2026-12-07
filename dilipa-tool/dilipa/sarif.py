@@ -77,6 +77,7 @@ def _result(target: str, call: dict) -> dict:
         }],
         "properties": {
             "address": call.get("address"),
+            "section": call.get("section"),
             "cwe": cwe,
             "category": call.get("category"),
             "stackCapacity": call.get("stack_capacity"),

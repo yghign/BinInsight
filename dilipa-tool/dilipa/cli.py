@@ -21,7 +21,7 @@ from pathlib import Path
 import click
 
 from . import __version__
-from .elf_parser import parse_elf, ElfInfo
+from .elf_parser import parse_elf, ElfInfo, ExecSection, exec_section_of
 from .disassembler import disassemble, call_sites_to_dicts, UnsupportedArchError
 from .danger_funcs import DANGER_NAMES, safe_replace, cwe_of
 from .pltmap import build_plt_map
@@ -96,23 +96,51 @@ def main() -> None:
 
 # ── analyze ──────────────────────────────────────────────────
 
+def _scan_segments(info: ElfInfo, elf: str) -> list[ExecSection]:
+    """返回要扫描的可执行段; 无 section header 时回退到 .text.
+
+    正常 ELF 走 info.exec_sections (含 .init/.fini/.text.unlikely 等);
+    极少数被裁剪掉 section 表但保留 .text 信息的样本, 回退旧路径.
+    """
+    if info.exec_sections:
+        return info.exec_sections
+    if info.text_offset is not None and info.text_vaddr is not None and info.text_size:
+        return [ExecSection(
+            name=".text",
+            offset=info.text_offset,
+            vaddr=info.text_vaddr,
+            size=info.text_size,
+            data=_read_text_section(elf, info),
+        )]
+    return []
+
+
 def _scan_one(elf: str) -> dict:
     """扫描单个 ELF, 返回报告 dict (供 analyze 与 scan-dir 复用).
 
-    相比旧版 analyze, 这里给每个危险调用补了 `file_offset` —— SARIF 需要
-    文件内字节偏移 (二进制没有行号). 偏移按 .text 段基址换算.
+    覆盖**全部可执行段** (SHF_EXECINSTR), 不再只扫 .text —— .init / .fini /
+    .text.unlikely / .text.hot 里的危险调用同样会被发现.
+    每个危险调用带 section 与 file_offset (SARIF 需要文件内字节偏移).
     """
     info = parse_elf(elf)
-    if info.text_offset is None:
-        raise RuntimeError("未找到 .text 段, 无法反汇编")
+    segments = _scan_segments(info, elf)
+    if not segments:
+        raise RuntimeError("未找到可执行段, 无法反汇编")
 
     pltmap = build_plt_map(elf)
-    code = _read_text_section(elf, info)
-    result = disassemble(code, info.text_vaddr or 0, info.arch, info.bits,
-                         pltmap=pltmap, endian=info.endian)
+    all_sites = []
+    instruction_count = 0
+    scanned_sections: list[str] = []
+    for seg in segments:
+        res = disassemble(seg.data, seg.vaddr, info.arch, info.bits,
+                          pltmap=pltmap, endian=info.endian)
+        all_sites.extend(res.call_sites)
+        instruction_count += len(res.instructions)
+        scanned_sections.append(seg.name)
 
     report = _header(info)
     report["cmd"] = "analyze"
+    report["scanned_sections"] = scanned_sections
     report["plt"] = {
         "resolved": len(pltmap.name_to_stub),
         "names": pltmap.available_names(),
@@ -120,18 +148,22 @@ def _scan_one(elf: str) -> dict:
         "got_slots": len(pltmap.name_to_got),
         "resolver": pltmap.source,
     }
-    calls = call_sites_to_dicts(result.call_sites)
-    # 补 file_offset: 虚拟地址 → .text 段内文件偏移
-    if info.text_offset is not None and info.text_vaddr is not None:
-        for c in calls:
-            try:
-                c["file_offset"] = info.text_offset + (int(c["address"], 16) - info.text_vaddr)
-            except (ValueError, TypeError):
-                c["file_offset"] = None
+    calls = call_sites_to_dicts(all_sites)
+    # 补 section + file_offset: 虚拟地址 → 所属可执行段内的文件偏移
+    for c in calls:
+        try:
+            addr = int(c["address"], 16)
+        except (ValueError, TypeError):
+            c["section"] = None
+            c["file_offset"] = None
+            continue
+        sec = exec_section_of(info, addr)
+        c["section"] = sec.name if sec else None
+        c["file_offset"] = (sec.offset + (addr - sec.vaddr)) if sec else None
     report["calls"] = calls
     report["dangerous"] = [c for c in calls if c["is_dangerous"]]
     report["stack_risks"] = [c for c in calls if c["risk_level"] != "none"]
-    report["instruction_count"] = len(result.instructions)
+    report["instruction_count"] = instruction_count
     return report
 
 

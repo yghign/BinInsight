@@ -23,7 +23,7 @@ import struct
 from dataclasses import dataclass
 from typing import Iterable
 
-from .elf_parser import ElfInfo
+from .elf_parser import ElfInfo, exec_section_of
 from .pltmap import PltMap
 
 
@@ -52,12 +52,19 @@ def locate_call(data: bytes, info: ElfInfo, addr: int) -> int:
          指令长度恰好 5 字节 (E8 rel32), 目标地址 == 原 call 的 rel32 解算值.
          挡掉"某条指令中间恰好含 E8 字节"这类野地址.
     """
-    if info.text_offset is None or info.text_vaddr is None or info.text_size is None:
-        raise PatchInvariantError("缺少 .text 段信息, 无法定位 call")
-    if not (info.text_vaddr <= addr < info.text_vaddr + info.text_size):
-        raise PatchInvariantError(f"地址 {hex(addr)} 不在 .text 段内")
+    if info.text_offset is None and not info.exec_sections:
+        raise PatchInvariantError("缺少可执行段信息, 无法定位 call")
 
-    off = info.text_offset + (addr - info.text_vaddr)
+    # 按地址找所属可执行段; 找不到再回退 .text (无 section 表的样本)
+    sec = exec_section_of(info, addr)
+    if sec is not None:
+        off = sec.offset + (addr - sec.vaddr)
+    elif (info.text_vaddr is not None and info.text_offset is not None
+          and info.text_size and info.text_vaddr <= addr < info.text_vaddr + info.text_size):
+        off = info.text_offset + (addr - info.text_vaddr)
+    else:
+        raise PatchInvariantError(f"地址 {hex(addr)} 不在任何可执行段内")
+
     if off < 0 or off + 5 > len(data):
         raise PatchInvariantError(f"文件偏移 {hex(off)} 越界")
     if data[off] != 0xE8:

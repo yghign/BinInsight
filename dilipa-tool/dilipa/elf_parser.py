@@ -8,6 +8,21 @@ from elftools.elf.elffile import ELFFile
 
 
 @dataclass
+class ExecSection:
+    """一个可执行 section (SHF_EXECINSTR) —— 扫描的输入单元.
+
+    真实二进制里危险调用不只在 .text: .init / .fini / .text.unlikely /
+    .text.hot 同样会调用危险函数, 只扫 .text 会漏.
+    """
+
+    name: str
+    offset: int      # 文件偏移
+    vaddr: int       # 运行时虚拟地址
+    size: int
+    data: bytes
+
+
+@dataclass
 class ElfInfo:
     path: str
     arch: str           # x86-64, i386, ARM64 ...
@@ -22,6 +37,7 @@ class ElfInfo:
     text_offset: Optional[int] = None
     text_size: Optional[int] = None
     text_vaddr: Optional[int] = None
+    exec_sections: list[ExecSection] = field(default_factory=list)  # 全部可执行段
 
 
 def parse_elf(path: str | Path) -> ElfInfo:
@@ -73,6 +89,26 @@ def parse_elf(path: str | Path) -> ElfInfo:
                 info.text_size = int(sec["sh_size"])
                 info.text_vaddr = int(sec["sh_addr"])
 
+            # 收集全部可执行段 (SHF_EXECINSTR = 0x4); NOBITS 无数据
+            flags = int(sec["sh_flags"])
+            sh_type = str(sec["sh_type"])
+            size = int(sec["sh_size"])
+            if (flags & 0x4) and sh_type == "SHT_PROGBITS" and size > 0:
+                try:
+                    data = sec.data()
+                except Exception:      # noqa: BLE001 — 压缩/损坏段直接跳过
+                    data = None
+                if data:
+                    info.exec_sections.append(ExecSection(
+                        name=sec.name,
+                        offset=int(sec["sh_offset"]),
+                        vaddr=int(sec["sh_addr"]),
+                        size=size,
+                        data=data,
+                    ))
+        # 按虚拟地址排序, 便于后续按地址定位所属段
+        info.exec_sections.sort(key=lambda s: s.vaddr)
+
         # Symbols (.symtab / .dynsym)
         for sec_name in (".symtab", ".dynsym"):
             try:
@@ -106,3 +142,11 @@ def parse_elf(path: str | Path) -> ElfInfo:
                 info.got_addresses[sec_name] = int(sec["sh_addr"])
 
         return info
+
+
+def exec_section_of(info: ElfInfo, addr: int) -> Optional[ExecSection]:
+    """返回地址所属的可执行段; 不落在任何可执行段内则 None."""
+    for s in info.exec_sections:
+        if s.vaddr <= addr < s.vaddr + s.size:
+            return s
+    return None
