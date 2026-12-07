@@ -1,0 +1,118 @@
+"""PE 扫描原型 —— 识别对导入函数 (IAT) 的调用, 复用 ELF 侧的危险函数判定.
+
+PE 与 ELF 的调用形态差异:
+  ELF (x86-64):  call rel32 → .plt stub → jmp [GOT]
+  PE  (x86-64):  call qword ptr [rip + disp]  → 直接读 IAT 槽
+
+所以这里不需要 PLT 映射, 只要把 `call [mem]` 的目标地址算出来, 查 IAT 槽
+地址表即可得到函数名.
+
+范围: 只认直接 `call [IAT]` / `jmp [IAT]`; 寄存器间接调用 (call rax) 静态不可解,
+跳过. 不做栈容量估算 (PE 原型只做「调了哪些危险导入」).
+"""
+from __future__ import annotations
+
+from capstone import Cs, CS_ARCH_X86, CS_MODE_32, CS_MODE_64
+from capstone.x86 import X86_OP_MEM, X86_REG_RIP, X86_REG_EIP
+
+from . import __version__
+from .danger_funcs import (
+    DANGER_NAMES, safe_replace, cwe_of, category_of, is_prove_supported,
+)
+from .pe_parser import PeInfo, PeSection, parse_pe
+
+
+def _mem_call_target(insn, bits: int) -> int | None:
+    """把 `call [mem]` 的目标内存地址算出来; 寄存器间接/非内存操作数返回 None."""
+    for op in insn.operands:
+        if op.type != X86_OP_MEM:
+            continue
+        m = op.mem
+        if m.base == X86_REG_RIP or (bits == 32 and m.base == X86_REG_EIP):
+            return insn.address + insn.size + m.disp
+        if m.base == 0 and m.index == 0:          # 绝对地址寻址
+            return m.disp & ((1 << bits) - 1)
+    return None
+
+
+def _make_call(func: str, addr: int, target: int, sec: PeSection, info: PeInfo) -> dict:
+    dangerous = func in DANGER_NAMES
+    base_va = info.image_base + sec.virtual_address
+    return {
+        "address": hex(addr),
+        "target_func": func,
+        "target_addr": hex(target),
+        "is_dangerous": dangerous,
+        "safe_alt": safe_replace(func) if dangerous else None,
+        "cwe": cwe_of(func) if dangerous else None,
+        "category": category_of(func) if dangerous else None,
+        "prove_supported": is_prove_supported(func) if dangerous else False,
+        "frame_size": None,
+        "stack_capacity": None,
+        "risk_level": "none",              # PE 原型不算栈风险
+        "capacity_source": None,
+        "capacity_confident": False,
+        "capacity_reason": None,
+        "section": sec.name,
+        "file_offset": sec.raw_offset + (addr - base_va),
+    }
+
+
+def scan_pe(path: str) -> dict:
+    """扫描 PE 的可执行段, 返回与 ELF analyze 对齐的报告结构."""
+    info = parse_pe(path)
+
+    if info.bits not in (32, 64):
+        raise ValueError(f"不支持的 PE 位数: {info.bits}")
+
+    md = Cs(CS_ARCH_X86, CS_MODE_64 if info.bits == 64 else CS_MODE_32)
+    md.detail = True
+    # .text 里嵌有跳转表/对齐填充, 线性扫描遇到无效字节会整体停止;
+    # skipdata 让 capstone 按 1 字节跳过继续, 保证段内后面的 call 不被漏掉.
+    md.skipdata = True
+
+    calls: list[dict] = []
+    instruction_count = 0
+    scanned_sections: list[str] = []
+
+    for sec in info.exec_sections:
+        scanned_sections.append(sec.name)
+        base_va = info.image_base + sec.virtual_address
+        for insn in md.disasm(sec.data, base_va):
+            if insn.mnemonic == ".byte":      # skipdata 跳过数据字节, 不计入指令
+                continue
+            instruction_count += 1
+            if insn.mnemonic not in ("call", "jmp"):
+                continue
+            target = _mem_call_target(insn, info.bits)
+            if target is None:
+                continue
+            func = info.iat.get(target)
+            if func is None:
+                continue
+            calls.append(_make_call(func, insn.address, target, sec, info))
+
+    dangerous = [c for c in calls if c["is_dangerous"]]
+    dlls = sorted({imp.dll for imp in info.imports})
+
+    return {
+        "tool": "dilipa",
+        "version": __version__,
+        "cmd": "scan-pe",
+        "path": str(info.path),
+        "arch": info.arch,
+        "bits": info.bits,
+        "endian": "little",
+        "e_type": "pe",
+        "entry": hex(info.entry),
+        "image_base": hex(info.image_base),
+        "sections": [s.name for s in info.sections],
+        "scanned_sections": scanned_sections,
+        "import_dlls": dlls,
+        "import_count": len(info.imports),
+        "iat_slots": len(info.iat),
+        "calls": calls,
+        "dangerous": dangerous,
+        "stack_risks": [],
+        "instruction_count": instruction_count,
+    }

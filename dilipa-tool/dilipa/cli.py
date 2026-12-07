@@ -215,6 +215,17 @@ def _print_report(report: dict) -> None:
     help="输出格式: json(默认) / sarif(GitHub Code Scanning) / text(仅终端)",
 )
 def analyze(elf: str, output: str | None, fmt: str) -> None:
+    # PE 文件走独立命令, 避免 pyelftools 抛出难以理解的解析错误
+    try:
+        with open(elf, "rb") as f:
+            magic = f.read(2)
+    except OSError as e:
+        click.echo(f"[!] 无法读取文件: {e}", err=True)
+        sys.exit(1)
+    if magic == b"MZ":
+        click.echo("[!] 这是 PE (Windows) 文件, 请用 `dilipa scan-pe <file>`", err=True)
+        sys.exit(1)
+
     try:
         report = _scan_one(elf)
     except UnsupportedArchError as e:
@@ -344,6 +355,51 @@ def scan_dir(directory: str, output: str | None, fmt: str, cwe_filter: str | Non
         with open(output, "w", encoding="utf-8") as f:
             json.dump(summary, f, indent=2, ensure_ascii=False)
     click.echo(f"[✓] 汇总报告: {output}")
+
+
+# ── scan-pe ─────────────────────────────────────────────────
+
+@main.command("scan-pe", help="扫描 PE (Windows exe/dll) 的危险导入调用 (最小原型)")
+@click.argument("pe", type=click.Path(exists=True))
+@click.option("--output", "-o", type=click.Path(), default=None,
+              help="输出路径 (默认 dilipa-pe-report.json / .sarif; text 不写文件)")
+@click.option("--format", "fmt", type=click.Choice(["text", "json", "sarif"]),
+              default="text", help="输出格式: text(默认) / json / sarif")
+def scan_pe_cmd(pe: str, output: str | None, fmt: str) -> None:
+    from .pe_scan import scan_pe
+    from .pe_parser import PeFormatError
+
+    try:
+        report = scan_pe(pe)
+    except PeFormatError as e:
+        click.echo(f"[!] PE 解析失败: {e}", err=True)
+        sys.exit(1)
+    except ValueError as e:
+        click.echo(f"[!] {e}", err=True)
+        sys.exit(1)
+
+    click.echo(f"[*] {Path(pe).name}  {report['arch']}/{report['bits']}位  "
+               f"导入 {report['import_count']} 个函数 / {len(report['import_dlls'])} 个 DLL")
+    click.echo(f"    扫描段: {', '.join(report['scanned_sections']) or '(无可执行段)'}")
+    click.echo(f"    指令总数: {report['instruction_count']}")
+    click.echo(f"    导入调用: {len(report['calls'])}   危险: {len(report['dangerous'])}")
+    for d in report["dangerous"]:
+        click.echo(f"      - {d['target_func']} @ {d['address']}"
+                   f" ({d['cwe']}) → {d['safe_alt']}")
+
+    if fmt == "text":
+        return
+    if output is None:
+        output = "dilipa-pe-report.json" if fmt == "json" else "dilipa-pe-report.sarif"
+
+    if fmt == "sarif":
+        doc = to_sarif([report], __version__)
+        with open(output, "w", encoding="utf-8") as f:
+            json.dump(doc, f, indent=2, ensure_ascii=False)
+    else:
+        with open(output, "w", encoding="utf-8") as f:
+            json.dump(report, f, indent=2, ensure_ascii=False)
+    click.echo(f"[✓] 报告: {output}")
 
 
 # ── lift ─────────────────────────────────────────────────────
