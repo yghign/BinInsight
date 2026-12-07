@@ -1237,6 +1237,27 @@ def _enclosing_func(elf_path: str, addr: int, call_targets=()) -> int | None:
     return max(floor) if floor else None
 
 
+def _build_static_only_report(info: ElfInfo, func_name: str, cs) -> dict:
+    """非 x86-64 架构的 prove 结论: 明确标「仅静态」, 不伪造动态验证结果.
+
+    Unicorn 模拟器只实现了 x86-64; 对 ARM/MIPS/i386 等架构, prove 不能给出
+    vulnerable/safe 这种「已执行」的结论. 与其抛 inconclusive 让人误以为
+    「跑了但没结果」, 不如显式声明 static_only=True + dynamic_supported=False.
+    """
+    report = _header(info)
+    report["cmd"] = "prove"
+    report["function"] = func_name
+    report["call_site"] = hex(cs.address) if cs is not None else None
+    report["capacity"] = cs.stack_capacity if cs is not None else None
+    report["dynamic_supported"] = False
+    report["static_only"] = True
+    report["verdict"] = "inconclusive"
+    report["reason"] = f"unsupported-arch:{info.arch}"
+    report["note"] = ("prove 的动态验证基于 Unicorn x86-64; 该架构仅能做静态扫描, "
+                      "请使用 dilipa analyze / scan-dir")
+    return report
+
+
 @main.command(help="动态验证: 以受控输入执行目标函数, 看返回地址是否被覆盖; --against 对照补丁后 ELF")
 @click.argument("elf", type=click.Path(exists=True))
 @click.option("--func", "func_name", default="strcpy", show_default=True, help="危险函数名")
@@ -1289,10 +1310,36 @@ def prove(elf: str, func_name: str, call_addr: str | None, entry: str | None,
         click.echo(f"[!] {e}", err=True)
         sys.exit(1)
 
+    # A4: 非 x86-64 —— 明确标「仅静态」, 不伪造动态验证结论.
+    # 静态扫描对 ARM/MIPS/i386 仍然有效, 所以先尝试定位调用点再降级.
     if info.arch != "x86-64":
-        click.echo(f"[!] prove 目前只支持 x86-64 (当前 {info.arch}); "
-                   "补丁链路本身也只处理 E8 rel32", err=True)
-        sys.exit(1)
+        cs = None
+        try:
+            if call_addr:
+                a = _parse_addr(call_addr)
+                cs = next((c for c in result.call_sites if c.address == a), None)
+            else:
+                cs = next((c for c in result.call_sites if c.target_func == func_name), None)
+        except Exception:            # noqa: BLE001 — 地址解析失败不影响降级结论
+            cs = None
+
+        rep = _build_static_only_report(info, func_name, cs)
+        if output:
+            with open(output, "w", encoding="utf-8") as f:
+                json.dump(rep, f, indent=2, ensure_ascii=False)
+
+        click.echo(f"[i] {info.arch} 架构: prove 的动态验证仅支持 x86-64, 跳过执行")
+        if cs is not None:
+            cap_txt = f", 容量={cs.stack_capacity}" if cs.stack_capacity else ""
+            click.echo(f"    静态扫描命中: {cs.target_func} @ {hex(cs.address)}"
+                       f" ({cs.cwe}{cap_txt})")
+        else:
+            click.echo(f"    静态扫描未找到 {func_name} 调用点")
+        click.echo("    该文件仍可用 `dilipa analyze` / `dilipa scan-dir` 做静态检测")
+        click.echo("[?] 结论: inconclusive — 该架构不支持动态验证 (仅静态)")
+        if output:
+            click.echo(f"[✓] 报告: {output}")
+        sys.exit(2)
 
     if info.e_type != "executable" and entry is None:
         # PIE 已支持: 装载时统一加 load bias, 这里只提示入口是相对偏移
