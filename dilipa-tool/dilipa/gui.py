@@ -1,11 +1,17 @@
-"""Dilipa GUI — 用 tkinter 套一层，双击 dilipa.exe 就能跑。
+"""Dilipa GUI — tkinter 桌面界面。
 
-核心流程:
-  选 ELF 文件 → 调用 analyze/lift 内部函数 → 把结果渲染到表格 + 反汇编视图
+支持的流程:
+  1. 打开 ELF 或 PE 文件 (按 magic 自动识别)
+  2. 扫描: ELF 走全部可执行段, PE 走 IAT 导入调用识别
+  3. 结果展示: 危险调用表 / 全部调用表 / 反汇编 / 伪 C
+     双击表格行可跳转到反汇编对应地址
+  4. 导出 JSON / SARIF (GitHub Code Scanning 可读)
+  5. 动态验证 (仅 x86-64 ELF): 对选中的危险调用跑 Unicorn, 看返回地址是否被覆盖
 
 不依赖 Kali、不依赖 WSL、不依赖 gcc —— 纯 Python + pyelftools + capstone。
 """
 from __future__ import annotations
+
 import json
 import threading
 import tkinter as tk
@@ -13,109 +19,135 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
 from . import __version__
-from .cli import (
-    parse_elf,
-    disassemble,
-    call_sites_to_dicts,
-    _read_text_section,
-    _make_pseudo_c,
-    _suggest_fix,
-    ElfInfo,
-)
+from .cli import _scan_one, _enclosing_func
 from .disassembler import UnsupportedArchError
-from .danger_funcs import safe_replace, cwe_of
-from .pltmap import build_plt_map
+from .elf_parser import parse_elf
+from .pe_parser import PeFormatError
+from .pe_scan import scan_pe
+from .sarif import to_sarif
 
 
-APP_TITLE = f"Dilipa v{__version__} — ELF 二进制微补丁工具"
+APP_TITLE = f"Dilipa v{__version__} — 二进制漏洞扫描与微补丁工具"
+
+# Notebook 页索引
+TAB_DANGER = 0
+TAB_ALL_CALLS = 1
+TAB_DISASM = 2
+TAB_PSEUDO = 3
+
+# 反汇编视图超过这个行数时, 只渲染危险调用附近上下文 (避免界面卡顿)
+# 5 万行以内一次性插入 Text 约 1 秒, 体验可接受; 超过再裁剪.
+_DISASM_FULL_LIMIT = 50000
+_DISASM_CONTEXT = 15
+
+
+def _detect_kind(path: str) -> str | None:
+    """按文件头 magic 识别格式: 'elf' / 'pe' / None."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(4)
+    except OSError:
+        return None
+    if head == b"\x7fELF":
+        return "elf"
+    if head[:2] == b"MZ":
+        return "pe"
+    return None
 
 
 class DilipaApp(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.title(APP_TITLE)
-        self.geometry("1080x680")
-        self.minsize(900, 560)
+        self.geometry("1180x720")
+        self.minsize(960, 600)
 
-        self.current_elf_path: str | None = None
-        self.current_info: ElfInfo | None = None
+        self.current_path: str | None = None
+        self.current_kind: str | None = None
+        self.current_info = None          # ElfInfo (PE 暂不保留)
+        self._report: dict | None = None
+        self._addr_line: dict[int, int] = {}      # call 地址(int) → 反汇编行号
+        self._row_call: dict[str, dict] = {}      # Treeview iid → call dict
+        self._all_row_call: dict[str, dict] = {}
+
         self._build_ui()
 
     # ── UI 搭建 ──────────────────────────────────────────────
     def _build_ui(self) -> None:
         self._apply_theme()
 
-        # 顶部工具条
-        toolbar = ttk.Frame(self, padding=(12, 10))
+        # ── 工具条 ──
+        toolbar = ttk.Frame(self, padding=(12, 10, 12, 6))
         toolbar.pack(side="top", fill="x")
 
-        ttk.Button(toolbar, text="📂 打开 ELF 文件", command=self._on_open).pack(side="left")
+        ttk.Button(toolbar, text="打开文件", command=self._on_open).pack(side="left")
         self._path_var = tk.StringVar(value="(未选择文件)")
-        ttk.Label(toolbar, textvariable=self._path_var, foreground="#666").pack(
+        ttk.Label(toolbar, textvariable=self._path_var, foreground="#5b6673").pack(
             side="left", padx=(12, 0)
         )
 
         ttk.Separator(toolbar, orient="vertical").pack(side="left", fill="y", padx=14)
 
         self._btn_analyze = ttk.Button(
-            toolbar, text="🔍 扫描危险函数", command=self._on_analyze, state="disabled"
+            toolbar, text="扫描", style="Accent.TButton",
+            command=self._on_analyze, state="disabled",
         )
         self._btn_analyze.pack(side="left")
+        self._btn_prove = ttk.Button(
+            toolbar, text="动态验证", command=self._on_prove, state="disabled"
+        )
+        self._btn_prove.pack(side="left", padx=(6, 0))
         self._btn_pseudo = ttk.Button(
-            toolbar, text="📝 生成伪 C", command=self._on_pseudo_c, state="disabled"
+            toolbar, text="生成伪 C", command=self._on_pseudo_c, state="disabled"
         )
         self._btn_pseudo.pack(side="left", padx=(6, 0))
-        self._btn_export = ttk.Button(
-            toolbar, text="💾 导出 JSON", command=self._on_export, state="disabled"
+
+        ttk.Separator(toolbar, orient="vertical").pack(side="left", fill="y", padx=14)
+
+        self._btn_json = ttk.Button(
+            toolbar, text="导出 JSON", command=self._on_export_json, state="disabled"
         )
-        self._btn_export.pack(side="left", padx=(6, 0))
+        self._btn_json.pack(side="left")
+        self._btn_sarif = ttk.Button(
+            toolbar, text="导出 SARIF", command=self._on_export_sarif, state="disabled"
+        )
+        self._btn_sarif.pack(side="left", padx=(6, 0))
 
-        # 主区域: 左信息 + 中表格 + 右反汇编
-        body = ttk.Frame(self)
-        body.pack(side="top", fill="both", expand=True, padx=12, pady=(0, 6))
+        # ── 主体 ──
+        body = ttk.Frame(self, padding=(12, 0, 12, 6))
+        body.pack(side="top", fill="both", expand=True)
 
-        # 左侧: 基本信息
-        left = ttk.LabelFrame(body, text="二进制信息", padding=8)
+        left = ttk.LabelFrame(body, text="概览", padding=8)
         left.pack(side="left", fill="y")
         self._info_text = scrolledtext.ScrolledText(
-            left, width=32, height=22, wrap="word", state="disabled",
-            font=("Consolas", 10), background="#1e1e1e", foreground="#d4d4d4",
+            left, width=38, height=26, wrap="word", state="disabled",
+            font=("Consolas", 9), background="#1e1e1e", foreground="#d4d4d4",
             borderwidth=0, highlightthickness=0,
         )
         self._info_text.pack(fill="both", expand=True)
+        self._info_text.tag_configure("title", foreground="#79c0ff")
+        self._info_text.tag_configure("warn", foreground="#ff9e64")
+        self._info_text.tag_configure("ok", foreground="#7ee787")
 
-        # 右侧: Notebook 表格 + 反汇编
         right = ttk.Frame(body)
         right.pack(side="left", fill="both", expand=True, padx=(10, 0))
 
         self._nb = ttk.Notebook(right)
         self._nb.pack(fill="both", expand=True)
 
-        # Tab 1: 危险调用表格
-        tab_call = ttk.Frame(self._nb, padding=6)
-        self._nb.add(tab_call, text="危险调用")
+        # Tab 0: 危险调用
+        self._tree = self._build_call_tree(
+            self._nb, "危险调用", ("addr", "func", "cwe", "risk", "section", "safe_alt", "suggest"),
+            [("地址", 90), ("危险函数", 120), ("CWE", 78), ("栈风险", 95),
+             ("段", 80), ("安全替代", 130), ("修复建议", 240)],
+        )
+        # Tab 1: 全部调用
+        self._all_tree = self._build_call_tree(
+            self._nb, "全部调用", ("addr", "func", "section", "cwe", "mark"),
+            [("地址", 100), ("函数", 160), ("段", 90), ("CWE", 90), ("标记", 80)],
+        )
 
-        cols = ("addr", "func", "cwe", "risk", "safe_alt", "suggest")
-        self._tree = ttk.Treeview(tab_call, columns=cols, show="headings", selectmode="browse")
-        self._tree.heading("addr", text="地址")
-        self._tree.heading("func", text="危险函数")
-        self._tree.heading("cwe", text="CWE")
-        self._tree.heading("risk", text="栈风险")
-        self._tree.heading("safe_alt", text="安全替代")
-        self._tree.heading("suggest", text="修复建议")
-        self._tree.column("addr", width=90, anchor="center")
-        self._tree.column("func", width=120, anchor="w")
-        self._tree.column("cwe", width=80, anchor="center")
-        self._tree.column("risk", width=110, anchor="center")
-        self._tree.column("safe_alt", width=120, anchor="w")
-        self._tree.column("suggest", width=260, anchor="w")
-
-        vsb = ttk.Scrollbar(tab_call, orient="vertical", command=self._tree.yview)
-        self._tree.configure(yscrollcommand=vsb.set)
-        self._tree.pack(side="left", fill="both", expand=True)
-        vsb.pack(side="right", fill="y")
-
-        # Tab 2: 反汇编视图
+        # Tab 2: 反汇编
         tab_dis = ttk.Frame(self._nb, padding=6)
         self._nb.add(tab_dis, text="反汇编")
         self._disasm_text = scrolledtext.ScrolledText(
@@ -124,13 +156,13 @@ class DilipaApp(tk.Tk):
             borderwidth=0, highlightthickness=0,
         )
         self._disasm_text.pack(fill="both", expand=True)
-        # 语法标记
         self._disasm_text.tag_configure("addr", foreground="#79c0ff")
         self._disasm_text.tag_configure("call", foreground="#ff7b72")
         self._disasm_text.tag_configure("danger", background="#3a1f1f")
-        self._disasm_text.tag_configure("plt", foreground="#d2a8ff")
+        self._disasm_text.tag_configure("gap", foreground="#6e7681")
+        self._disasm_text.tag_configure("highlight", background="#264f78")
 
-        # Tab 3: 伪 C 视图
+        # Tab 3: 伪 C
         tab_c = ttk.Frame(self._nb, padding=6)
         self._nb.add(tab_c, text="伪 C")
         self._pseudo_text = scrolledtext.ScrolledText(
@@ -142,15 +174,37 @@ class DilipaApp(tk.Tk):
         self._pseudo_text.tag_configure("danger", foreground="#ff7b72")
         self._pseudo_text.tag_configure("comment", foreground="#8b949e")
 
-        # 底部状态栏
-        self._status_var = tk.StringVar(value="就绪 — 选择一个 ELF 文件开始分析")
-        ttk.Label(self, textvariable=self._status_var, anchor="w", padding=(12, 4),
-                  foreground="#888").pack(side="bottom", fill="x")
+        # 状态栏
+        self._status_var = tk.StringVar(value="就绪 — 打开一个 ELF 或 PE 文件开始分析")
+        ttk.Label(self, textvariable=self._status_var, anchor="w", padding=(12, 5),
+                  foreground="#5b6673").pack(side="bottom", fill="x")
+
+    def _build_call_tree(self, notebook, title: str, cols: tuple[str, ...],
+                         widths: list[tuple[str, int]]) -> ttk.Treeview:
+        frame = ttk.Frame(notebook, padding=6)
+        notebook.add(frame, text=title)
+
+        tree = ttk.Treeview(frame, columns=cols, show="headings", selectmode="browse")
+        for (label, width), col in zip(widths, cols):
+            tree.heading(col, text=label)
+            anchor = "center" if col in ("addr", "cwe", "risk", "mark", "section") else "w"
+            tree.column(col, width=width, anchor=anchor, stretch=(col in ("suggest", "func")))
+
+        tree.tag_configure("odd", background="#f7f9fc")
+        tree.tag_configure("danger", foreground="#b91c1c")
+
+        vsb = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=vsb.set)
+        tree.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+
+        tree.bind("<Double-1>", self._on_row_double_click)
+        return tree
 
     def _apply_theme(self) -> None:
-        """Clam 主题 + 深色 accent。"""
+        """Clam 主题 + 统一字体与按钮层级。"""
         try:
-            self.tk.call("tk", "scaling", 1.2)
+            self.tk.call("tk", "scaling", 1.15)
         except tk.TclError:
             pass
         style = ttk.Style(self)
@@ -158,235 +212,551 @@ class DilipaApp(tk.Tk):
             style.theme_use("clam")
         except tk.TclError:
             pass
-        style.configure("Treeview", font=("Segoe UI", 10), rowheight=24)
-        style.configure("Treeview.Heading", font=("Segoe UI", 10, "bold"))
+        style.configure(".", font=("Segoe UI", 9))
+        style.configure("TButton", padding=(10, 5))
+        style.configure("Accent.TButton", padding=(12, 5), font=("Segoe UI", 9, "bold"))
+        style.configure("Treeview", font=("Segoe UI", 9), rowheight=25,
+                        background="white", fieldbackground="white")
+        style.configure("Treeview.Heading", font=("Segoe UI", 9, "bold"),
+                        background="#eef2f7", relief="flat")
+        style.map("Treeview.Heading", background=[("active", "#e2e8f0")])
+        style.map("Treeview", background=[("selected", "#cfe3ff")],
+                  foreground=[("selected", "#0b1a2b")])
+        style.configure("TLabelframe.Label", font=("Segoe UI", 9, "bold"), foreground="#33475b")
 
     # ── 事件处理 ──────────────────────────────────────────────
     def _on_open(self) -> None:
         path = filedialog.askopenfilename(
-            title="选择 ELF 二进制",
-            filetypes=[("ELF 文件", "*.elf *.so *.out"), ("可执行文件", "*.*")],
+            title="选择二进制文件 (ELF / PE)",
+            filetypes=[
+                ("支持的二进制", "*.elf *.so *.out *.exe *.dll"),
+                ("ELF 文件", "*.elf *.so *.out"),
+                ("PE 文件", "*.exe *.dll"),
+                ("所有文件", "*.*"),
+            ],
         )
         if not path:
             return
-        self.current_elf_path = path
+        kind = _detect_kind(path)
+        if kind is None:
+            messagebox.showwarning("格式不支持", "只支持 ELF (\\x7fELF) 或 PE (MZ) 文件。")
+            return
+
+        self.current_path = path
+        self.current_kind = kind
+        self.current_info = None
+        self._report = None
         self._path_var.set(path)
-        self._btn_analyze.config(state="normal")
-        self._btn_pseudo.config(state="normal")
-        self._btn_export.config(state="normal")
-        self._status_var.set(f"已加载 {Path(path).name}  —  点击「扫描危险函数」开始")
+        self.title(f"{APP_TITLE} — {Path(path).name}")
+
+        for btn in (self._btn_analyze, self._btn_pseudo, self._btn_json, self._btn_sarif):
+            btn.config(state="normal")
+        self._btn_prove.config(state="disabled")
+        self._status_var.set(
+            f"已加载 {Path(path).name} ({kind.upper()}) — 点击「扫描」开始"
+        )
         self._reset_panels()
 
     def _on_analyze(self) -> None:
-        if not self.current_elf_path:
+        if not self.current_path:
             return
-        self._status_var.set("正在分析…")
+        self._status_var.set("正在扫描…")
         self.update_idletasks()
-        threading.Thread(target=self._run_analyze, daemon=True).start()
+        threading.Thread(target=self._run_analyze, args=(self.current_path, self.current_kind),
+                         daemon=True).start()
 
-    def _run_analyze(self) -> None:
-        # assert non-None — 仅在 _on_analyze 检查过后才通过线程调用进来
-        elf_path = self.current_elf_path
-        if elf_path is None:
-            self.after(0, lambda: self._status_var.set("请先选择 ELF 文件"))
-            return
-
+    def _run_analyze(self, path: str, kind: str | None) -> None:
         try:
-            info = parse_elf(elf_path)
-        except Exception as e:
-            self.after(0, lambda: messagebox.showerror("解析失败", str(e)))
-            self.after(0, lambda: self._status_var.set(f"解析失败: {e}"))
-            return
-
-        if info.text_offset is None:
-            # 诊断: 到底是 ET_EXEC 无 section header, 还是真的缺 .text
-            kind = info.e_type
-            if len(info.sections) <= 2:
-                detail = (f"\n\n诊断: {kind}, 仅 {len(info.sections)} 个 section header.\n"
-                          f"可能是裁剪过度 / 非标准 ELF / 编译工具链问题.\n"
-                          f"建议: 先用 samples/test-minimal.elf 验证工具流程.")
+            if kind == "pe":
+                report = scan_pe(path, with_instructions=True)
+                info = None
             else:
-                detail = f"\n\n诊断: 共有 {len(info.sections)} 个 section, 但 none 名为 .text."
-            self.after(0, lambda detail=detail: messagebox.showwarning(
-                "无 .text 段", f"{Path(elf_path).name} 不含 .text 段, 无法反汇编{detail}"
-            ))
-            self.after(0, lambda: self._status_var.set(
-                f"⚠ {Path(elf_path).name}: 无 .text 段 ({kind})"))
+                report = _scan_one(path, with_instructions=True)
+                info = parse_elf(path)
+        except PeFormatError as e:
+            self._fail("PE 解析失败", str(e))
+            return
+        except UnsupportedArchError as e:
+            self._fail("架构暂不支持",
+                       f"{e}\n\n可改用 Ghidra / radare2 反汇编；"
+                       f"或用 samples/test-minimal.elf 验证工具流程。")
+            return
+        except RuntimeError as e:
+            self._fail("扫描失败", str(e))
+            return
+        except Exception as e:  # noqa: BLE001 — GUI 必须兜住任何异常, 否则线程静默死亡
+            self._fail("扫描失败", f"{type(e).__name__}: {e}")
+            return
+
+        self._report = report
+        self.current_info = info
+
+        self.after(0, self._render_all, report)
+
+    def _fail(self, title: str, detail: str) -> None:
+        self.after(0, lambda: messagebox.showerror(title, detail))
+        self.after(0, lambda: self._status_var.set(f"{title}: {detail.splitlines()[0]}"))
+
+    def _on_row_double_click(self, event) -> None:
+        tree = event.widget
+        iid = tree.identify_row(event.y)
+        if not iid:
+            return
+        self._jump_to_call(tree, iid)
+
+    def _jump_to_call(self, tree: ttk.Treeview, iid: str) -> None:
+        mapping = self._row_call if tree is self._tree else self._all_row_call
+        call = mapping.get(iid)
+        if not call:
+            return
+        try:
+            addr = int(call["address"], 16)
+        except (ValueError, TypeError):
+            return
+        line = self._addr_line.get(addr)
+        if line is None:
+            self._status_var.set(f"{call['address']} 不在反汇编视图中 (上下文裁剪模式)")
+            return
+        self._nb.select(TAB_DISASM)
+        self._disasm_text.tag_remove("highlight", "1.0", "end")
+        self._disasm_text.see(f"{line}.0")
+        self._disasm_text.tag_add("highlight", f"{line}.0", f"{line}.end")
+        self._status_var.set(f"已定位 {call['target_func']} @ {call['address']}")
+
+    def _on_prove(self) -> None:
+        if not self._report:
+            messagebox.showinfo("提示", "请先扫描")
+            return
+        report = self._report
+        if self.current_kind != "elf" or report.get("arch") != "x86-64":
+            messagebox.showinfo(
+                "仅静态",
+                f"动态验证只支持 x86-64 ELF。\n当前: {report.get('e_type')} / "
+                f"{report.get('arch')}。\n该文件仍可用静态扫描结果。",
+            )
+            return
+
+        call = self._selected_call()
+        if call is None:
+            messagebox.showinfo("提示", "请先在「危险调用」或「全部调用」表里选中一行")
+            return
+        if not call.get("is_dangerous"):
+            messagebox.showinfo("提示", f"{call['target_func']} 不是危险函数，无需动态验证")
+            return
+        if not call.get("prove_supported"):
+            messagebox.showinfo(
+                "不支持动态验证",
+                f"{call['target_func']} ({call.get('cwe')}) 不属于栈溢出类，\n"
+                f"Unicorn 只能验证「输入越界写覆盖返回地址」。",
+            )
+            return
+
+        cap = call.get("stack_capacity") or 64
+        payload = b"A" * max(64, cap * 2)
+        self._status_var.set(f"正在动态验证 {call['target_func']} @ {call['address']} …")
+        self._btn_prove.config(state="disabled")
+        threading.Thread(target=self._run_prove, args=(call, cap, payload), daemon=True).start()
+
+    def _selected_call(self) -> dict | None:
+        for tree, mapping in ((self._tree, self._row_call), (self._all_tree, self._all_row_call)):
+            sel = tree.selection()
+            if sel:
+                return mapping.get(sel[0])
+        return None
+
+    def _run_prove(self, call: dict, cap: int, payload: bytes) -> None:
+        try:
+            from .emulate import ElfEmulator, EmulationError
+        except ImportError as e:
+            self.after(0, lambda e=e: self._prove_done(None, f"缺少 unicorn: {e}"))
             return
 
         try:
-            code = _read_text_section(elf_path, info)
-            pltmap = build_plt_map(elf_path)
-            result = disassemble(code, info.text_vaddr or 0, info.arch, info.bits,
-                                 pltmap=pltmap, endian=info.endian)
-        except UnsupportedArchError as e:
-            msg = (f"{e}\n\n"
-                   f"你加载的是 {info.arch} {info.bits} 位文件。\n"
-                   f"如果是 ESP32/ESP8266 (Xtensa), 可改用 Ghidra / radare2 反汇编;\n"
-                   f"建议先用 samples/test-minimal.elf 或 x86-64 的 ELF 验证工具流程。")
-            self.after(0, lambda: messagebox.showwarning("架构暂不支持", msg))
-            self.after(0, lambda: self._status_var.set(f"暂不支持 {info.arch} 架构"))
+            addr = int(call["address"], 16)
+            targets = []
+            for c in (self._report or {}).get("calls", []):
+                ta = c.get("target_addr")
+                if ta:
+                    try:
+                        targets.append(int(ta, 16))
+                    except (ValueError, TypeError):
+                        pass
+            entry = _enclosing_func(self.current_path, addr, targets)
+            if entry is None and self.current_info is not None:
+                entry = self.current_info.entry
+            if entry is None:
+                raise EmulationError("无法确定函数入口, 请用 CLI 的 --entry 指定")
+
+            emu = ElfEmulator(self.current_path, payload, capacity=cap)
+            result = emu.run(entry, addr, call["target_func"], intercept=True)
+        except EmulationError as e:
+            self.after(0, lambda e=e: self._prove_done(None, f"无法建立执行镜像: {e}"))
             return
-        except Exception as e:
-            self.after(0, lambda: messagebox.showerror("反汇编失败", str(e)))
+        except Exception as e:  # noqa: BLE001
+            self.after(0, lambda e=e: self._prove_done(None, f"{type(e).__name__}: {e}"))
             return
 
-        self.current_info = info
-        self._last_result = result
-        self._last_pltmap = pltmap
-        self._last_calls = call_sites_to_dicts(result.call_sites)
+        self.after(0, lambda: self._prove_done(result, None, call, cap))
 
-        # 回主线程刷新 UI
-        self.after(0, self._render_info, info)
-        self.after(0, self._render_calls, result.call_sites)
-        self.after(0, self._render_disasm, result.instructions, result.call_sites)
-        dangerous = [c for c in self._last_calls if c["is_dangerous"]]
-        if dangerous:
-            hint = ""
-        elif result.call_sites:
-            hint = " · 未发现危险函数 ✓"
+    def _prove_done(self, result, error: str | None, call: dict | None = None,
+                    cap: int | None = None) -> None:
+        self._btn_prove.config(state="normal")
+        if error:
+            self._status_var.set(f"动态验证失败: {error}")
+            messagebox.showerror("动态验证失败", error)
+            return
+
+        icon = {"vulnerable": "VULNERABLE", "safe": "SAFE",
+                "inconclusive": "INCONCLUSIVE"}.get(result.verdict, "?")
+        detail = (
+            f"{call['target_func']} @ {call['address']}  容量={cap}\n\n"
+            f"判定: {icon}\n原因: {result.reason}\n\n"
+            f"返回地址覆盖: {result.return_address_overwritten}\n"
+            f"写入字节: {result.bytes_written} (超容量 {result.bytes_past_capacity})\n"
+            f"执行指令: {result.instructions}\n停止于: {result.stopped_at}"
+        )
+        self._status_var.set(f"动态验证: {icon} — {result.reason}")
+        if result.verdict == "vulnerable":
+            messagebox.showwarning("动态验证: 漏洞可复现", detail)
         else:
-            hint = " · 未解析到任何 call (静态链接且符号被裁剪 / 非常规调用约定)"
-        self.after(0, lambda: self._status_var.set(
-            f"✓ 指令 {len(result.instructions)} 条 · Call {len(result.call_sites)} 处 · 危险 {len(dangerous)} 处{hint}"
-        ))
+            messagebox.showinfo(f"动态验证: {icon}", detail)
 
     def _on_pseudo_c(self) -> None:
-        if not self.current_info or not hasattr(self, "_last_result"):
-            messagebox.showinfo("提示", "请先点击「扫描危险函数」")
+        if not self._report:
+            messagebox.showinfo("提示", "请先扫描")
             return
-        pseudo = _make_pseudo_c(self._last_result.call_sites, self.current_info)
-        self._render_pseudo(pseudo)
-        self._nb.select(2)  # 切到伪 C tab
+        self._render_pseudo(self._make_pseudo(self._report))
+        self._nb.select(TAB_PSEUDO)
 
-    def _on_export(self) -> None:
-        if not self.current_info or not hasattr(self, "_last_result"):
+    def _make_pseudo(self, report: dict) -> str:
+        name = Path(report.get("path", "?")).name
+        lines = [
+            "// Dilipa 自动生成的调用清单（简化伪 C）",
+            f"// 文件: {name}  arch={report.get('arch')}  type={report.get('e_type')}",
+            "// 说明: 仅展示危险调用的语义; 参数未做数据流恢复",
+            "",
+            "void lifted_function() {",
+        ]
+        dangerous = report.get("dangerous") or []
+        if dangerous:
+            for c in dangerous:
+                hint = f"   // 建议: {c['safe_alt']}" if c.get("safe_alt") else ""
+                lines.append(
+                    f"  [危险] {c['target_func']}(...);"
+                    f"   // {c['address']} @ {c.get('section') or '?'}{hint}"
+                )
+        else:
+            calls = (report.get("calls") or [])[:50]
+            lines.append("  // 未发现危险调用, 以下是前 50 条普通调用")
+            for c in calls:
+                lines.append(
+                    f"  {c['target_func']}(...);   // {c['address']} @ {c.get('section') or '?'}"
+                )
+        lines.append("}")
+        return "\n".join(lines)
+
+    def _clean_report(self) -> dict:
+        rep = dict(self._report or {})
+        rep.pop("_instructions", None)
+        return rep
+
+    def _on_export_json(self) -> None:
+        if not self._report:
             messagebox.showinfo("提示", "请先扫描")
             return
         path = filedialog.asksaveasfilename(
-            title="导出 dilipa-report.json",
+            title="导出 JSON 报告",
             defaultextension=".json",
             initialfile="dilipa-report.json",
             filetypes=[("JSON", "*.json")],
         )
         if not path:
             return
-
-        from .cli import _header
-        report = _header(self.current_info)
-        report["calls"] = self._last_calls
-        report["dangerous"] = [c for c in self._last_calls if c["is_dangerous"]]
-        report["instruction_count"] = len(self._last_result.instructions)
-
         try:
             with open(path, "w", encoding="utf-8") as f:
-                json.dump(report, f, indent=2, ensure_ascii=False)
+                json.dump(self._clean_report(), f, indent=2, ensure_ascii=False)
             messagebox.showinfo("导出成功", f"已保存到 {path}")
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
+            messagebox.showerror("导出失败", str(e))
+
+    def _on_export_sarif(self) -> None:
+        if not self._report:
+            messagebox.showinfo("提示", "请先扫描")
+            return
+        path = filedialog.asksaveasfilename(
+            title="导出 SARIF 报告",
+            defaultextension=".sarif",
+            initialfile="dilipa-report.sarif",
+            filetypes=[("SARIF", "*.sarif"), ("JSON", "*.json")],
+        )
+        if not path:
+            return
+        try:
+            doc = to_sarif([self._clean_report()], __version__)
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(doc, f, indent=2, ensure_ascii=False)
+            messagebox.showinfo("导出成功", f"已保存 SARIF 到 {path}\n可导入 GitHub Code Scanning / VSCode")
+        except Exception as e:  # noqa: BLE001
             messagebox.showerror("导出失败", str(e))
 
     # ── 渲染 ──────────────────────────────────────────────────
     def _reset_panels(self) -> None:
-        for item in self._tree.get_children():
-            self._tree.delete(item)
-        self._info_text.config(state="normal"); self._info_text.delete("1.0", "end"); self._info_text.config(state="disabled")
-        self._disasm_text.config(state="normal"); self._disasm_text.delete("1.0", "end"); self._disasm_text.config(state="disabled")
-        self._pseudo_text.config(state="normal"); self._pseudo_text.delete("1.0", "end"); self._pseudo_text.config(state="disabled")
+        for tree in (self._tree, self._all_tree):
+            for item in tree.get_children():
+                tree.delete(item)
+        self._row_call.clear()
+        self._all_row_call.clear()
+        self._addr_line.clear()
+        for widget in (self._info_text, self._disasm_text, self._pseudo_text):
+            widget.config(state="normal")
+            widget.delete("1.0", "end")
+            widget.config(state="disabled")
 
-    def _render_info(self, info: ElfInfo) -> None:
-        self._info_text.config(state="normal")
-        self._info_text.delete("1.0", "end")
-        parts = [
-            f"文件: {Path(info.path).name}",
-            f"",
-            f"架构:      {info.arch}",
-            f"位数:      {info.bits}-bit",
-            f"字节序:    {info.endian}",
-            f"类型:      {info.e_type}",
-            f"入口点:    {info.entry}",
-            f"",
-            f".text 段:",
-            f"  偏移:    {info.text_offset}",
-            f"  虚拟地址:{info.text_vaddr}",
-            f"  大小:    {info.text_size} bytes",
-            f"",
-        ]
-        pm = getattr(self, "_last_pltmap", None)
-        if pm is not None:
-            parts += [
-                f"符号解析:",
-                f"  PLT stub:  {len(pm.name_to_stub)} 个",
-                f"  静态函数:  {len(pm.sym_to_name)} 个",
-                f"",
-            ]
-        parts.append(f"段列表 ({len(info.sections)}):")
-        for s in info.sections:
-            parts.append(f"  · {s}")
-        self._info_text.insert("end", "\n".join(parts))
-        self._info_text.config(state="disabled")
+    def _render_all(self, report: dict) -> None:
+        self._render_info(report)
+        self._render_danger_table(report)
+        self._render_all_calls_table(report)
+        self._render_disasm(report)
 
-    def _render_calls(self, call_sites) -> None:
-        for item in self._tree.get_children():
-            self._tree.delete(item)
-        for cs in call_sites:
-            if not cs.is_dangerous:
-                continue  # 表格只显示危险的
-            fix_hint = _suggest_fix(cs.target_func, cs.safe_alt) if cs.safe_alt else ""
-            if cs.risk_level == "high":
-                risk_text = f"高 (缓冲区 {cs.stack_capacity}B)" if cs.stack_capacity else "高"
-            elif cs.risk_level == "medium":
-                risk_text = "中"
-            else:
-                risk_text = "—"
-            self._tree.insert("", "end", values=(
-                hex(cs.address),
-                cs.target_func,
-                cs.cwe or "",
-                risk_text,
-                cs.safe_alt or "",
-                fix_hint,
+        # 动态验证仅对 x86-64 ELF 有意义, 其他组合禁用按钮避免误点
+        can_prove = self.current_kind == "elf" and report.get("arch") == "x86-64"
+        self._btn_prove.config(state="normal" if can_prove else "disabled")
+
+        dangerous = report.get("dangerous") or []
+        calls = report.get("calls") or []
+        if dangerous:
+            hint = ""
+        elif calls:
+            hint = " · 未发现危险函数"
+        else:
+            hint = " · 未解析到任何调用"
+        self._status_var.set(
+            f"完成 — 文件类型 {report.get('e_type')} · 架构 {report.get('arch')}/{report.get('bits')}位"
+            f" · 指令 {report.get('instruction_count')} 条"
+            f" · 调用 {len(calls)} 处 · 危险 {len(dangerous)} 处{hint}"
+        )
+        if dangerous:
+            self._nb.select(TAB_DANGER)
+        else:
+            self._nb.select(TAB_ALL_CALLS)
+
+    def _render_info(self, report: dict) -> None:
+        t = self._info_text
+        t.config(state="normal")
+        t.delete("1.0", "end")
+
+        def add(text: str, tag: str | None = None) -> None:
+            t.insert("end", text, tag)
+
+        add("文件\n", "title")
+        add(f"  {Path(report.get('path', '?')).name}\n\n")
+        add("基本信息\n", "title")
+        add(f"  类型:   {report.get('e_type')}\n")
+        add(f"  架构:   {report.get('arch')} ({report.get('bits')}-bit, {report.get('endian')})\n")
+        add(f"  入口:   {report.get('entry')}\n")
+        sections = report.get("scanned_sections") or []
+        add(f"  扫描段: {', '.join(sections) if sections else '(无)'}\n")
+        add(f"  指令:   {report.get('instruction_count')}\n")
+        add(f"  调用:   {len(report.get('calls') or [])}\n")
+
+        if report.get("e_type") == "pe":
+            add("\nPE 导入\n", "title")
+            add(f"  导入函数: {report.get('import_count')}\n")
+            add(f"  DLL 数:   {len(report.get('import_dlls') or [])}\n")
+            add(f"  IAT 槽:   {report.get('iat_slots')}\n")
+        else:
+            plt = report.get("plt") or {}
+            add("\nELF 符号\n", "title")
+            add(f"  PLT stub: {plt.get('resolved')}\n")
+            add(f"  静态函数: {plt.get('static_func_symbols')}\n")
+            add(f"  GOT 槽:   {plt.get('got_slots')}\n")
+
+        dangerous = report.get("dangerous") or []
+        add("\nCWE 分布\n", "title")
+        if dangerous:
+            counts: dict[str, int] = {}
+            for c in dangerous:
+                key = c.get("cwe") or "unknown"
+                counts[key] = counts.get(key, 0) + 1
+            for cwe, n in sorted(counts.items(), key=lambda kv: -kv[1]):
+                add(f"  {cwe:<10} {n}\n")
+        else:
+            add("  (无危险调用)\n", "ok")
+
+        add("\nTop 危险函数\n", "title")
+        if dangerous:
+            fcount: dict[str, int] = {}
+            for c in dangerous:
+                fcount[c["target_func"]] = fcount.get(c["target_func"], 0) + 1
+            for func, n in sorted(fcount.items(), key=lambda kv: -kv[1])[:8]:
+                add(f"  {func:<14} {n}\n")
+        else:
+            add("  —\n")
+
+        add("\n提示\n", "title")
+        add("  双击表格行 → 跳转反汇编\n")
+        add("  选中危险行 → 点「动态验证」(仅 x86-64 ELF)\n")
+
+        t.config(state="disabled")
+
+    def _render_danger_table(self, report: dict) -> None:
+        tree = self._tree
+        for item in tree.get_children():
+            tree.delete(item)
+        self._row_call.clear()
+
+        for i, c in enumerate(report.get("dangerous") or []):
+            cap = c.get("stack_capacity")
+            risk = {"high": "高", "medium": "中"}.get(c.get("risk_level") or "", "—")
+            if cap and c.get("risk_level") == "high":
+                risk = f"高 ({cap}B)"
+            suggest = self._suggest_fix(c)
+            tags = ["danger"] if c.get("risk_level") == "high" else []
+            if i % 2 == 1:
+                tags.append("odd")
+            iid = tree.insert("", "end", tags=tuple(tags), values=(
+                c.get("address", ""),
+                c.get("target_func", ""),
+                c.get("cwe") or "",
+                risk,
+                c.get("section") or "",
+                c.get("safe_alt") or "",
+                suggest,
             ))
+            self._row_call[iid] = c
 
-    def _render_disasm(self, instructions, call_sites) -> None:
-        # 建立 call 地址 → call_site 映射
-        danger_addrs = {cs.address for cs in call_sites if cs.is_dangerous}
-        plt_map: dict[int, str] = {}
-        for cs in call_sites:
-            plt_map[cs.address] = cs.target_plt
+    def _render_all_calls_table(self, report: dict) -> None:
+        tree = self._all_tree
+        for item in tree.get_children():
+            tree.delete(item)
+        self._all_row_call.clear()
 
-        self._disasm_text.config(state="normal")
-        self._disasm_text.delete("1.0", "end")
+        for i, c in enumerate(report.get("calls") or []):
+            tags = ["danger"] if c.get("is_dangerous") else []
+            if i % 2 == 1:
+                tags.append("odd")
+            iid = tree.insert("", "end", tags=tuple(tags), values=(
+                c.get("address", ""),
+                c.get("target_func") or "(未解析)",
+                c.get("section") or "",
+                c.get("cwe") or "",
+                "危险" if c.get("is_dangerous") else "",
+            ))
+            self._all_row_call[iid] = c
 
-        for ins in instructions:
-            addr_hex = ins["addr"]
-            addr_int = int(addr_hex, 16)
-            line = f"{addr_hex}  {ins['mnemonic']:<7} {ins['op_str']}\n"
+    def _suggest_fix(self, c: dict) -> str:
+        safe = c.get("safe_alt")
+        func = c.get("target_func") or ""
+        if not safe:
+            return ""
+        mapping = {
+            "strcpy": "strncpy(dst, src, sizeof(dst)-1); dst[sizeof(dst)-1]=0;",
+            "strcat": "strncat(dst, src, sizeof(dst)-strlen(dst)-1);",
+            "gets": "fgets(buf, sizeof(buf), stdin);",
+            "sprintf": "snprintf(buf, sizeof(buf), fmt, ...);",
+            "memcpy": "先校验 size <= sizeof(dst) 再拷贝",
+            "memmove": "先校验 size <= sizeof(dst) 再拷贝",
+        }
+        return mapping.get(func, safe)
 
-            # 用不同 tag 标记
-            if ins["mnemonic"] == "call" and addr_int in danger_addrs:
-                self._disasm_text.insert("end", line, ("danger", "call"))
-            elif ins["mnemonic"] == "call":
-                tag = ("plt",) if addr_int in plt_map else ()
-                self._disasm_text.insert("end", line, tag + ("call",))
-            else:
-                self._disasm_text.insert("end", line)
+    def _render_disasm(self, report: dict) -> None:
+        instructions = report.get("_instructions") or []
+        calls = report.get("calls") or []
+        danger_addrs = set()
+        call_func: dict[int, str] = {}
+        for c in calls:
+            try:
+                a = int(c["address"], 16)
+            except (ValueError, TypeError):
+                continue
+            call_func[a] = c.get("target_func") or ""
+            if c.get("is_dangerous"):
+                danger_addrs.add(a)
 
-        self._disasm_text.config(state="disabled")
+        self._addr_line.clear()
+        t = self._disasm_text
+        t.config(state="normal")
+        t.delete("1.0", "end")
+
+        if not instructions:
+            t.insert("end", "(无反汇编结果)")
+            t.config(state="disabled")
+            return
+
+        # 大文件只渲染危险调用附近上下文, 避免界面卡顿
+        total = len(instructions)
+        keep: set[int] | None = None
+        if total > _DISASM_FULL_LIMIT:
+            keep = set()
+            for idx, ins in enumerate(instructions):
+                try:
+                    if int(ins["addr"], 16) in danger_addrs:
+                        lo = max(0, idx - _DISASM_CONTEXT)
+                        hi = min(total, idx + _DISASM_CONTEXT + 1)
+                        keep.update(range(lo, hi))
+                except (ValueError, TypeError, KeyError):
+                    continue
+            if not keep:                      # 没有危险调用时退化为前 2000 行
+                keep = set(range(min(total, 2000)))
+
+        # 裁剪模式的提示行先占第 1 行, 后续行号要整体 +1
+        offset = 0
+        if keep is not None:
+            t.insert("end", f"// 共 {total} 条指令, 已裁剪为危险调用附近上下文 "
+                            f"(双击表格仍可定位)\n", "gap")
+            offset = 1
+
+        lines: list[str] = []
+        line_danger: list[int] = []
+        line_call: list[int] = []
+        prev_kept = None
+
+        for idx, ins in enumerate(instructions):
+            if keep is not None and idx not in keep:
+                continue
+            if prev_kept is not None and idx != prev_kept + 1:
+                lines.append("        ...")
+            prev_kept = idx
+
+            addr_hex = ins.get("addr", "")
+            mnemonic = ins.get("mnemonic", "")
+            op_str = ins.get("op_str", "")
+            lines.append(f"{addr_hex}  {mnemonic:<7} {op_str}")
+            line_no = offset + len(lines)
+
+            try:
+                addr_int = int(addr_hex, 16)
+            except (ValueError, TypeError):
+                addr_int = -1
+            if addr_int >= 0:
+                self._addr_line[addr_int] = line_no
+            if addr_int in danger_addrs:
+                line_danger.append(line_no)
+            elif addr_int in call_func:
+                line_call.append(line_no)
+
+        t.insert("end", "\n".join(lines))
+        for ln in line_call:
+            t.tag_add("call", f"{ln}.0", f"{ln}.end")
+        for ln in line_danger:
+            t.tag_add("danger", f"{ln}.0", f"{ln}.end")
+            t.tag_add("call", f"{ln}.0", f"{ln}.end")
+
+        t.config(state="disabled")
 
     def _render_pseudo(self, pseudo_c: str) -> None:
-        self._pseudo_text.config(state="normal")
-        self._pseudo_text.delete("1.0", "end")
-
+        t = self._pseudo_text
+        t.config(state="normal")
+        t.delete("1.0", "end")
         for raw in pseudo_c.split("\n"):
             line = raw + "\n"
             if raw.lstrip().startswith("//"):
-                self._pseudo_text.insert("end", line, "comment")
+                t.insert("end", line, "comment")
             elif "[危险]" in raw:
-                self._pseudo_text.insert("end", line, "danger")
+                t.insert("end", line, "danger")
             else:
-                self._pseudo_text.insert("end", line)
-
-        self._pseudo_text.config(state="disabled")
+                t.insert("end", line)
+        t.config(state="disabled")
 
 
 def run_gui() -> None:

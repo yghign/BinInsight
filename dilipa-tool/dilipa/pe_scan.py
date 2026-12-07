@@ -58,8 +58,12 @@ def _make_call(func: str, addr: int, target: int, sec: PeSection, info: PeInfo) 
     }
 
 
-def scan_pe(path: str) -> dict:
-    """扫描 PE 的可执行段, 返回与 ELF analyze 对齐的报告结构."""
+def scan_pe(path: str, with_instructions: bool = False) -> dict:
+    """扫描 PE 的可执行段, 返回与 ELF analyze 对齐的报告结构.
+
+    with_instructions=True 时在 report["_instructions"] 放指令流 (带 section),
+    供 GUI 渲染; 不写入 JSON 报告.
+    """
     info = parse_pe(path)
 
     if info.bits not in (32, 64):
@@ -74,6 +78,7 @@ def scan_pe(path: str) -> dict:
     calls: list[dict] = []
     instruction_count = 0
     scanned_sections: list[str] = []
+    instructions: list[dict] = []
 
     for sec in info.exec_sections:
         scanned_sections.append(sec.name)
@@ -82,6 +87,13 @@ def scan_pe(path: str) -> dict:
             if insn.mnemonic == ".byte":      # skipdata 跳过数据字节, 不计入指令
                 continue
             instruction_count += 1
+            if with_instructions:
+                instructions.append({
+                    "addr": hex(insn.address),
+                    "mnemonic": insn.mnemonic,
+                    "op_str": insn.op_str,
+                    "section": sec.name,
+                })
             if insn.mnemonic not in ("call", "jmp"):
                 continue
             target = _mem_call_target(insn, info.bits)
@@ -95,7 +107,7 @@ def scan_pe(path: str) -> dict:
     dangerous = [c for c in calls if c["is_dangerous"]]
     dlls = sorted({imp.dll for imp in info.imports})
 
-    return {
+    report = {
         "tool": "dilipa",
         "version": __version__,
         "cmd": "scan-pe",
@@ -116,3 +128,6 @@ def scan_pe(path: str) -> dict:
         "stack_risks": [],
         "instruction_count": instruction_count,
     }
+    if with_instructions:
+        report["_instructions"] = instructions
+    return report

@@ -115,12 +115,15 @@ def _scan_segments(info: ElfInfo, elf: str) -> list[ExecSection]:
     return []
 
 
-def _scan_one(elf: str) -> dict:
+def _scan_one(elf: str, with_instructions: bool = False) -> dict:
     """扫描单个 ELF, 返回报告 dict (供 analyze 与 scan-dir 复用).
 
     覆盖**全部可执行段** (SHF_EXECINSTR), 不再只扫 .text —— .init / .fini /
     .text.unlikely / .text.hot 里的危险调用同样会被发现.
     每个危险调用带 section 与 file_offset (SARIF 需要文件内字节偏移).
+
+    with_instructions=True 时额外在 report["_instructions"] 放指令流
+    (带 section 字段) —— 供 GUI 渲染反汇编视图, 不写入 JSON 报告.
     """
     info = parse_elf(elf)
     segments = _scan_segments(info, elf)
@@ -131,12 +134,18 @@ def _scan_one(elf: str) -> dict:
     all_sites = []
     instruction_count = 0
     scanned_sections: list[str] = []
+    instructions: list[dict] = []
     for seg in segments:
         res = disassemble(seg.data, seg.vaddr, info.arch, info.bits,
                           pltmap=pltmap, endian=info.endian)
         all_sites.extend(res.call_sites)
         instruction_count += len(res.instructions)
         scanned_sections.append(seg.name)
+        if with_instructions:
+            for ins in res.instructions:
+                item = dict(ins)
+                item["section"] = seg.name
+                instructions.append(item)
 
     report = _header(info)
     report["cmd"] = "analyze"
@@ -164,6 +173,8 @@ def _scan_one(elf: str) -> dict:
     report["dangerous"] = [c for c in calls if c["is_dangerous"]]
     report["stack_risks"] = [c for c in calls if c["risk_level"] != "none"]
     report["instruction_count"] = instruction_count
+    if with_instructions:
+        report["_instructions"] = instructions
     return report
 
 
