@@ -1,7 +1,8 @@
-"""Dilipa CLI — 五个子命令: analyze / lift / patch / verify / space.
+"""Dilipa CLI — 子命令: analyze / scan-dir / lift / patch / verify / space / audit / prove / gui.
 
 用法:
-  dilipa analyze target.elf                   # 扫描危险调用
+  dilipa analyze target.elf                   # 扫描危险调用 (--format json|sarif|text)
+  dilipa scan-dir fw_root/                    # 递归扫描固件目录下所有 ELF, 汇总
   dilipa lift    target.elf --func main       # 反汇编指定函数, 生成 JSON
   dilipa patch   target.elf --replace strcpy:strncpy --out patched.elf
   dilipa verify  target.elf patched.elf        # 差分验证补丁
@@ -33,6 +34,7 @@ from .patch_backend import (
 )
 from .guard import apply_guard_patch
 from .wrapper import WrapperError, WrapperSpec, verify_wrapper_encoding, capacity_from_wrapper, CAPACITY_IMM_OFFSET
+from .sarif import to_sarif
 
 # x86-64 的 `jmp qword ptr [rip+disp32]` 共 6 字节, 与 PLT stub 同形
 JMP_RIP_SIZE = 6
@@ -94,28 +96,20 @@ def main() -> None:
 
 # ── analyze ──────────────────────────────────────────────────
 
-@main.command(help="扫描 ELF 文件中的危险函数调用, 输出 dilipa-report.json")
-@click.argument("elf", type=click.Path(exists=True))
-@click.option(
-    "--output", "-o",
-    type=click.Path(),
-    default="dilipa-report.json",
-    help="JSON 输出路径 (默认 dilipa-report.json)",
-)
-def analyze(elf: str, output: str) -> None:
-    info = parse_elf(elf)
+def _scan_one(elf: str) -> dict:
+    """扫描单个 ELF, 返回报告 dict (供 analyze 与 scan-dir 复用).
 
+    相比旧版 analyze, 这里给每个危险调用补了 `file_offset` —— SARIF 需要
+    文件内字节偏移 (二进制没有行号). 偏移按 .text 段基址换算.
+    """
+    info = parse_elf(elf)
     if info.text_offset is None:
-        click.echo("[!] 未找到 .text 段, 无法反汇编", err=True)
-        sys.exit(1)
+        raise RuntimeError("未找到 .text 段, 无法反汇编")
 
     pltmap = build_plt_map(elf)
     code = _read_text_section(elf, info)
-    try:
-        result = disassemble(code, info.text_vaddr or 0, info.arch, info.bits, pltmap=pltmap, endian=info.endian)
-    except UnsupportedArchError as e:
-        click.echo(f"[!] {e}", err=True)
-        sys.exit(1)
+    result = disassemble(code, info.text_vaddr or 0, info.arch, info.bits,
+                         pltmap=pltmap, endian=info.endian)
 
     report = _header(info)
     report["cmd"] = "analyze"
@@ -126,19 +120,44 @@ def analyze(elf: str, output: str) -> None:
         "got_slots": len(pltmap.name_to_got),
         "resolver": pltmap.source,
     }
-    report["calls"] = call_sites_to_dicts(result.call_sites)
-    report["dangerous"] = [c for c in report["calls"] if c["is_dangerous"]]
-    report["stack_risks"] = [c for c in report["calls"] if c["risk_level"] != "none"]
+    calls = call_sites_to_dicts(result.call_sites)
+    # 补 file_offset: 虚拟地址 → .text 段内文件偏移
+    if info.text_offset is not None and info.text_vaddr is not None:
+        for c in calls:
+            try:
+                c["file_offset"] = info.text_offset + (int(c["address"], 16) - info.text_vaddr)
+            except (ValueError, TypeError):
+                c["file_offset"] = None
+    report["calls"] = calls
+    report["dangerous"] = [c for c in calls if c["is_dangerous"]]
+    report["stack_risks"] = [c for c in calls if c["risk_level"] != "none"]
     report["instruction_count"] = len(result.instructions)
+    return report
 
-    with open(output, "w", encoding="utf-8") as f:
-        json.dump(report, f, indent=2, ensure_ascii=False)
 
-    click.echo(f"[✓] 分析完成: {output}")
-    click.echo(f"    PLT 解析: {len(pltmap.name_to_stub)} 个符号"
-               f" (resolver: {pltmap.source}, GOT 槽 {len(pltmap.name_to_got)} 个)")
-    click.echo(f"    指令总数: {len(result.instructions)}")
-    click.echo(f"    call 总数: {len(result.call_sites)}")
+def _emit_report(report: dict, output: str, fmt: str, quiet: bool = False) -> None:
+    """按格式写出单份扫描报告."""
+    if fmt == "sarif":
+        doc = to_sarif([report], __version__)
+        with open(output, "w", encoding="utf-8") as f:
+            json.dump(doc, f, indent=2, ensure_ascii=False)
+    elif fmt == "json":
+        with open(output, "w", encoding="utf-8") as f:
+            json.dump(report, f, indent=2, ensure_ascii=False)
+    else:  # text: 只打印, 不写文件
+        return
+
+    if not quiet:
+        click.echo(f"[✓] 分析完成: {output}")
+
+
+def _print_report(report: dict) -> None:
+    """控制台摘要 (各格式共用)."""
+    plt = report["plt"]
+    click.echo(f"    PLT 解析: {plt['resolved']} 个符号"
+               f" (resolver: {plt['resolver']}, GOT 槽 {plt['got_slots']} 个)")
+    click.echo(f"    指令总数: {report['instruction_count']}")
+    click.echo(f"    call 总数: {len(report['calls'])}")
     click.echo(f"    危险调用: {len(report['dangerous'])}")
     click.echo(f"    栈风险:   {len(report['stack_risks'])}")
     for d in report["dangerous"]:
@@ -147,6 +166,152 @@ def analyze(elf: str, output: str) -> None:
             f"      - {d['target_func']} @ {d['address']} ({d['cwe']})"
             f" 风险={d['risk_level']}{cap}  → {d['safe_alt']}"
         )
+
+
+@main.command(help="扫描 ELF 文件中的危险函数调用, 输出报告 (json / sarif / text)")
+@click.argument("elf", type=click.Path(exists=True))
+@click.option(
+    "--output", "-o",
+    type=click.Path(),
+    default=None,
+    help="输出路径 (默认 dilipa-report.json / .sarif; text 格式不写文件)",
+)
+@click.option(
+    "--format", "fmt",
+    type=click.Choice(["json", "sarif", "text"]),
+    default="json",
+    help="输出格式: json(默认) / sarif(GitHub Code Scanning) / text(仅终端)",
+)
+def analyze(elf: str, output: str | None, fmt: str) -> None:
+    try:
+        report = _scan_one(elf)
+    except UnsupportedArchError as e:
+        click.echo(f"[!] {e}", err=True)
+        sys.exit(1)
+    except RuntimeError as e:
+        click.echo(f"[!] {e}", err=True)
+        sys.exit(1)
+
+    ext = {"json": "json", "sarif": "sarif", "text": ""}[fmt]
+    if output is None:
+        output = f"dilipa-report.{ext}" if ext else ""
+
+    click.echo(f"[*] {Path(elf).name}  {report['arch']}/{report['bits']}位")
+    _print_report(report)
+    if output:
+        _emit_report(report, output, fmt)
+
+
+# ── scan-dir ────────────────────────────────────────────────
+
+_ELF_MAGIC = b"\x7fELF"
+
+
+def _is_elf_file(path: Path) -> bool:
+    """按 magic 识别 ELF —— 固件解包目录里混着脚本/压缩包/配置, 不能靠后缀."""
+    try:
+        with path.open("rb") as f:
+            return f.read(4) == _ELF_MAGIC
+    except OSError:
+        return False
+
+
+@main.command("scan-dir", help="递归扫描目录下所有 ELF, 汇总危险调用 (固件解包目录)")
+@click.argument("directory", type=click.Path(exists=True, file_okay=False))
+@click.option("--output", "-o", type=click.Path(), default=None,
+              help="汇总输出路径 (默认 dilipa-dir-report.json / .sarif; text 不写文件)")
+@click.option("--format", "fmt", type=click.Choice(["text", "json", "sarif"]),
+              default="text", help="输出格式: text(默认) / json / sarif")
+@click.option("--cwe", "cwe_filter", default=None,
+              help="只统计指定 CWE, 如 CWE-120")
+def scan_dir(directory: str, output: str | None, fmt: str, cwe_filter: str | None) -> None:
+    root = Path(directory)
+    reports: list[dict] = []
+    failed: list[tuple[str, str]] = []
+    non_elf = 0
+
+    for p in sorted(root.rglob("*")):
+        if not p.is_file():
+            continue
+        if not _is_elf_file(p):
+            non_elf += 1
+            continue
+        try:
+            reports.append(_scan_one(str(p)))
+        except UnsupportedArchError as e:
+            failed.append((str(p), str(e)))
+        except Exception as e:          # 单个文件解析失败不能中断整目录
+            failed.append((str(p), f"{type(e).__name__}: {e}"))
+
+    findings: list[tuple[str, dict]] = []
+    for rep in reports:
+        for d in rep["dangerous"]:
+            if cwe_filter and d.get("cwe") != cwe_filter:
+                continue
+            findings.append((rep["path"], d))
+
+    by_cwe: dict[str, int] = {}
+    by_func: dict[str, int] = {}
+    for _path, d in findings:
+        cwe = d.get("cwe") or "unknown"
+        by_cwe[cwe] = by_cwe.get(cwe, 0) + 1
+        by_func[d["target_func"]] = by_func.get(d["target_func"], 0) + 1
+
+    summary = {
+        "tool": "dilipa",
+        "version": __version__,
+        "cmd": "scan-dir",
+        "root": str(root),
+        "cwe_filter": cwe_filter,
+        "elf_scanned": len(reports),
+        "non_elf_skipped": non_elf,
+        "elf_failed": len(failed),
+        "total_dangerous": len(findings),
+        "by_cwe": dict(sorted(by_cwe.items(), key=lambda kv: -kv[1])),
+        "by_func": dict(sorted(by_func.items(), key=lambda kv: -kv[1])),
+        "findings": [
+            {"path": p, "address": d["address"], "func": d["target_func"],
+             "cwe": d.get("cwe"), "risk": d.get("risk_level")}
+            for p, d in findings
+        ],
+        "failed": [{"path": p, "error": e} for p, e in failed],
+    }
+
+    click.echo(f"[*] 扫描目录: {root}")
+    click.echo(f"    ELF 文件: {len(reports)}  非 ELF 跳过: {non_elf}  解析失败: {len(failed)}")
+    click.echo(f"    危险调用: {len(findings)}" + (f" (仅 {cwe_filter})" if cwe_filter else ""))
+    if by_cwe:
+        click.echo("    按 CWE 分布:")
+        for cwe, n in summary["by_cwe"].items():
+            click.echo(f"      {cwe:10s} {n}")
+    for p, d in findings[:20]:
+        click.echo(f"      {Path(p).name}: {d['target_func']} @ {d['address']}"
+                   f" ({d.get('cwe')}) 风险={d.get('risk_level')}")
+    if len(findings) > 20:
+        click.echo(f"      ... 还有 {len(findings) - 20} 条, 详见报告")
+    for p, e in failed[:5]:
+        click.echo(f"    [!] {Path(p).name}: {e}", err=True)
+
+    if fmt == "text":
+        return
+    if output is None:
+        output = "dilipa-dir-report.json" if fmt == "json" else "dilipa-dir-report.sarif"
+
+    if fmt == "sarif":
+        src = reports
+        if cwe_filter:
+            src = []
+            for r in reports:
+                r2 = dict(r)
+                r2["dangerous"] = [d for d in r["dangerous"] if d.get("cwe") == cwe_filter]
+                src.append(r2)
+        doc = to_sarif(src, __version__)
+        with open(output, "w", encoding="utf-8") as f:
+            json.dump(doc, f, indent=2, ensure_ascii=False)
+    else:
+        with open(output, "w", encoding="utf-8") as f:
+            json.dump(summary, f, indent=2, ensure_ascii=False)
+    click.echo(f"[✓] 汇总报告: {output}")
 
 
 # ── lift ─────────────────────────────────────────────────────
