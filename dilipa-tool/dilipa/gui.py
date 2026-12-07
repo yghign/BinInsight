@@ -128,13 +128,14 @@ class DilipaApp(tk.Tk):
         left.pack(side="left", fill="y")
         self._info_text = scrolledtext.ScrolledText(
             left, width=40, height=28, wrap="word", state="disabled",
-            font=("Consolas", 10), background="#1e1e1e", foreground="#d4d4d4",
+            font=("Consolas", 10), background="#ffffff", foreground="#1f2328",
             borderwidth=0, highlightthickness=0,
         )
         self._info_text.pack(fill="both", expand=True)
-        self._info_text.tag_configure("title", foreground="#79c0ff")
-        self._info_text.tag_configure("warn", foreground="#ff9e64")
-        self._info_text.tag_configure("ok", foreground="#7ee787")
+        self._info_text.tag_configure("title", foreground="#0550ae")
+        self._info_text.tag_configure("warn", foreground="#bc4c00")
+        self._info_text.tag_configure("ok", foreground="#1a7f37")
+        self._info_text.tag_configure("muted", foreground="#6e7781")
 
         right = ttk.Frame(body)
         right.pack(side="left", fill="both", expand=True, padx=(10, 0))
@@ -145,13 +146,13 @@ class DilipaApp(tk.Tk):
         # Tab 0: 危险调用
         self._tree = self._build_call_tree(
             self._nb, "危险调用", ("addr", "func", "cwe", "risk", "section", "safe_alt", "suggest"),
-            [("地址", 90), ("危险函数", 120), ("CWE", 78), ("栈风险", 95),
-             ("段", 80), ("安全替代", 130), ("修复建议", 240)],
+            [("地址", 100), ("危险函数", 130), ("CWE", 85), ("栈风险", 90),
+             ("段", 75), ("安全替代", 150), ("修复建议", 250)],
         )
         # Tab 1: 全部调用
         self._all_tree = self._build_call_tree(
             self._nb, "全部调用", ("addr", "func", "section", "cwe", "mark"),
-            [("地址", 100), ("函数", 160), ("段", 90), ("CWE", 90), ("标记", 80)],
+            [("地址", 110), ("函数", 170), ("段", 85), ("CWE", 85), ("判定", 80)],
         )
 
         # Tab 2: 反汇编
@@ -159,27 +160,27 @@ class DilipaApp(tk.Tk):
         self._nb.add(tab_dis, text="反汇编")
         self._disasm_text = scrolledtext.ScrolledText(
             tab_dis, wrap="none", state="disabled",
-            font=("Consolas", 11), background="#0d1117", foreground="#c9d1d9",
+            font=("Consolas", 11), background="#ffffff", foreground="#1f2328",
             borderwidth=0, highlightthickness=0,
         )
         self._disasm_text.pack(fill="both", expand=True)
-        self._disasm_text.tag_configure("addr", foreground="#79c0ff")
-        self._disasm_text.tag_configure("call", foreground="#ff7b72")
-        self._disasm_text.tag_configure("danger", background="#3a1f1f")
-        self._disasm_text.tag_configure("gap", foreground="#6e7681")
-        self._disasm_text.tag_configure("highlight", background="#264f78")
+        self._disasm_text.tag_configure("addr", foreground="#0550ae")
+        self._disasm_text.tag_configure("call", foreground="#cf222e")
+        self._disasm_text.tag_configure("danger", background="#ffebe9")
+        self._disasm_text.tag_configure("gap", foreground="#6e7781")
+        self._disasm_text.tag_configure("highlight", background="#fff8c5")
 
         # Tab 3: 伪 C
         tab_c = ttk.Frame(self._nb, padding=6)
         self._nb.add(tab_c, text="伪 C")
         self._pseudo_text = scrolledtext.ScrolledText(
-            tab_c, wrap="none", state="disabled",
-            font=("Consolas", 12), background="#161b22", foreground="#e6edf3",
+            tab_c, wrap="word", state="disabled",
+            font=("Consolas", 12), background="#ffffff", foreground="#1f2328",
             borderwidth=0, highlightthickness=0,
         )
         self._pseudo_text.pack(fill="both", expand=True)
-        self._pseudo_text.tag_configure("danger", foreground="#ff7b72")
-        self._pseudo_text.tag_configure("comment", foreground="#8b949e")
+        self._pseudo_text.tag_configure("danger", foreground="#cf222e")
+        self._pseudo_text.tag_configure("comment", foreground="#6e7781")
 
         # 状态栏
         self._status_var = tk.StringVar(value="就绪 — 打开一个 ELF 或 PE 文件开始分析")
@@ -191,17 +192,24 @@ class DilipaApp(tk.Tk):
         frame = ttk.Frame(notebook, padding=6)
         notebook.add(frame, text=title)
 
-        tree = ttk.Treeview(frame, columns=cols, show="headings", selectmode="browse")
+        inner = ttk.Frame(frame)
+        tree = ttk.Treeview(inner, columns=cols, show="headings", selectmode="browse")
         for (label, width), col in zip(widths, cols):
             tree.heading(col, text=label)
             anchor = "center" if col in ("addr", "cwe", "risk", "mark", "section") else "w"
-            tree.column(col, width=width, anchor=anchor, stretch=(col in ("suggest", "func")))
+            tree.column(col, width=width, minwidth=50, anchor=anchor,
+                        stretch=(col in ("suggest", "func")))
 
         tree.tag_configure("odd", background="#f7f9fc")
         tree.tag_configure("danger", foreground="#b91c1c")
 
-        vsb = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
-        tree.configure(yscrollcommand=vsb.set)
+        # 横向滚动条: 窗口变窄时最右侧列不会被裁掉
+        hsb = ttk.Scrollbar(frame, orient="horizontal", command=tree.xview)
+        hsb.pack(side="bottom", fill="x")
+        inner.pack(side="top", fill="both", expand=True)
+
+        vsb = ttk.Scrollbar(inner, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
         tree.pack(side="left", fill="both", expand=True)
         vsb.pack(side="right", fill="y")
 
@@ -623,7 +631,15 @@ class DilipaApp(tk.Tk):
             add("          结果仅供参考, 危险判定可能失真\n", "warn")
         add(f"  入口:   {report.get('entry')}\n")
         sections = report.get("scanned_sections") or []
-        add(f"  扫描段: {', '.join(sections) if sections else '(无)'}\n")
+        add(f"  代码段: {', '.join(sections) if sections else '(无)'}  (可执行)\n")
+        all_secs = report.get("sections") or []
+        if report.get("e_type") == "pe" and all_secs:
+            data_secs = [s for s in all_secs if s not in sections]
+            add(f"  数据段: {', '.join(data_secs)}\n", "muted")
+            add("  说明: 只有执行属性的段会被反汇编,\n", "muted")
+            add("        PE 通常只有 .text 可执行\n", "muted")
+        elif all_secs:
+            add(f"  全部段: {len(all_secs)} 个\n", "muted")
         add(f"  指令:   {report.get('instruction_count')}\n")
         add(f"  调用:   {len(report.get('calls') or [])}\n")
 
@@ -707,8 +723,8 @@ class DilipaApp(tk.Tk):
                 c.get("address", ""),
                 c.get("target_func") or "(未解析)",
                 c.get("section") or "",
-                c.get("cwe") or "",
-                "危险" if c.get("is_dangerous") else "",
+                c.get("cwe") or "—",
+                "危险" if c.get("is_dangerous") else "非危险",
             ))
             self._all_row_call[iid] = c
 
