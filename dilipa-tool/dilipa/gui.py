@@ -264,9 +264,9 @@ class DilipaApp(tk.Tk):
         self._path_var.set(path)
         self.title(f"{APP_TITLE} — {Path(path).name}")
 
-        for btn in (self._btn_analyze, self._btn_pseudo, self._btn_json, self._btn_sarif):
+        for btn in (self._btn_analyze, self._btn_pseudo, self._btn_json, self._btn_sarif,
+                    self._btn_prove):
             btn.config(state="normal")
-        self._btn_prove.config(state="disabled")
         self._status_var.set(
             f"已加载 {Path(path).name} ({kind.upper()}) — 点击「扫描」开始"
         )
@@ -385,11 +385,22 @@ class DilipaApp(tk.Tk):
             messagebox.showinfo("提示", "请先扫描")
             return
         report = self._report
-        if self.current_kind != "elf" or report.get("arch") != "x86-64":
+        if self.current_kind == "pe":
+            messagebox.showinfo(
+                "PE 仅支持静态扫描",
+                "动态验证需要 Unicorn 模拟执行目标程序, 目前只实现了 x86-64 ELF 的\n"
+                "装载、重定位与 libc 初始化。\n\n"
+                "PE 文件请使用静态扫描结果 (危险调用表 / 全部调用 / SARIF 报告)。\n"
+                "若要验证 PE 的实际可利用性, 建议用 IDA/Ghidra 或 WinDbg 动态调。",
+            )
+            return
+        if not report or report.get("arch") != "x86-64":
             messagebox.showinfo(
                 "仅静态",
-                f"动态验证只支持 x86-64 ELF。\n当前: {report.get('e_type')} / "
-                f"{report.get('arch')}。\n该文件仍可用静态扫描结果。",
+                f"动态验证只支持 x86-64 ELF。\n"
+                f"当前: {report.get('e_type') if report else '?'} / "
+                f"{report.get('arch') if report else '?'}。\n"
+                f"该文件仍可用静态扫描结果。",
             )
             return
 
@@ -588,9 +599,8 @@ class DilipaApp(tk.Tk):
         self._render_all_calls_table(report)
         self._render_disasm(report)
 
-        # 动态验证仅对 x86-64 ELF 有意义, 其他组合禁用按钮避免误点
-        can_prove = self.current_kind == "elf" and report.get("arch") == "x86-64"
-        self._btn_prove.config(state="normal" if can_prove else "disabled")
+        # 动态验证按钮不做禁用: 能力边界用弹窗说明比灰按钮更清楚
+        self._btn_prove.config(state="normal")
 
         dangerous = report.get("dangerous") or []
         calls = report.get("calls") or []
@@ -677,9 +687,15 @@ class DilipaApp(tk.Tk):
         else:
             add("  —\n")
 
-        add("\n提示\n", "title")
+        add("\n能力提示\n", "title")
+        if self.current_kind == "elf" and report.get("arch") == "x86-64":
+            add("  动态验证: 可用 (x86-64 ELF)\n", "ok")
+        elif report.get("e_type") == "pe":
+            add("  动态验证: 不可用 — PE 目前仅静态\n", "warn")
+        else:
+            add(f"  动态验证: 不可用 — {report.get('arch')} 暂不支持\n", "warn")
         add("  双击表格行 → 跳转反汇编\n")
-        add("  选中危险行 → 点「动态验证」(仅 x86-64 ELF)\n")
+        add("  选中危险行 → 点「动态验证」\n")
 
         t.config(state="disabled")
 
