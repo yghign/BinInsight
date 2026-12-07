@@ -116,6 +116,7 @@ def scan_pe(path: str, with_instructions: bool = False) -> dict:
         "bits": info.bits,
         "endian": "little",
         "e_type": "pe",
+        "dotnet": info.is_dotnet,
         "entry": hex(info.entry),
         "image_base": hex(info.image_base),
         "sections": [s.name for s in info.sections],

@@ -98,3 +98,22 @@ def test_scan_system_pe_32():
     assert rep["bits"] == 32, rep
     assert rep["import_count"] > 50
     assert rep["calls"], "32 位样本也应识别到导入调用"
+
+
+def test_dotnet_flag_detected():
+    """.NET 程序的 DataDirectory[14] 非零, 必须标记 dotnet, 避免用户误以为扫描失败."""
+    net = Path(r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\AddInUtil.exe")
+    if not net.exists():
+        return
+    info = parse_pe(str(net))
+    assert info.is_dotnet is True, info
+    rep = scan_pe(str(net))
+    assert rep["dotnet"] is True
+
+
+def test_dotnet_flag_false_for_native():
+    if not _NOTEPAD.exists():
+        return
+    info = parse_pe(str(_NOTEPAD))
+    assert info.is_dotnet is False
+    assert scan_pe(str(_NOTEPAD))["dotnet"] is False

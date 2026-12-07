@@ -71,6 +71,7 @@ class PeInfo:
     sections: list[PeSection] = field(default_factory=list)
     imports: list[PeImport] = field(default_factory=list)
     iat: dict[int, str] = field(default_factory=dict)   # IAT 槽地址 → 函数名
+    is_dotnet: bool = False  # DataDirectory[14] 非零 → 托管程序 (.NET)
 
     @property
     def exec_sections(self) -> list[PeSection]:
@@ -188,6 +189,10 @@ def parse_pe(path: str | Path) -> PeInfo:
         imp_rva = _u32(data, dir_off + 8)
         if imp_rva:
             _parse_imports(data, info, imp_rva, _rva_to_off, bits)
+
+    # ── CLR (.NET) 检测: DataDirectory[14] 指向 CLR Runtime Header ──
+    if num_dirs > 14:
+        info.is_dotnet = bool(_u32(data, dir_off + 14 * 8))
 
     return info
 

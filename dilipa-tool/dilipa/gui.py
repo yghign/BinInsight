@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import json
+import queue
 import threading
 import tkinter as tk
 from pathlib import Path
@@ -59,8 +60,8 @@ class DilipaApp(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.title(APP_TITLE)
-        self.geometry("1180x720")
-        self.minsize(960, 600)
+        self.geometry("1320x860")
+        self.minsize(1080, 680)
 
         self.current_path: str | None = None
         self.current_kind: str | None = None
@@ -69,6 +70,12 @@ class DilipaApp(tk.Tk):
         self._addr_line: dict[int, int] = {}      # call 地址(int) → 反汇编行号
         self._row_call: dict[str, dict] = {}      # Treeview iid → call dict
         self._all_row_call: dict[str, dict] = {}
+
+        # Tkinter 不是线程安全的: 子线程只把结果放进队列,
+        # 由主线程的 _poll 统一消费并更新 UI. 直接跨线程调 after/widget 会静默失效.
+        self._ui_q: queue.Queue = queue.Queue()
+        self._polling = False
+        self._scanning = False
 
         self._build_ui()
 
@@ -120,8 +127,8 @@ class DilipaApp(tk.Tk):
         left = ttk.LabelFrame(body, text="概览", padding=8)
         left.pack(side="left", fill="y")
         self._info_text = scrolledtext.ScrolledText(
-            left, width=38, height=26, wrap="word", state="disabled",
-            font=("Consolas", 9), background="#1e1e1e", foreground="#d4d4d4",
+            left, width=40, height=28, wrap="word", state="disabled",
+            font=("Consolas", 10), background="#1e1e1e", foreground="#d4d4d4",
             borderwidth=0, highlightthickness=0,
         )
         self._info_text.pack(fill="both", expand=True)
@@ -152,7 +159,7 @@ class DilipaApp(tk.Tk):
         self._nb.add(tab_dis, text="反汇编")
         self._disasm_text = scrolledtext.ScrolledText(
             tab_dis, wrap="none", state="disabled",
-            font=("Consolas", 10), background="#0d1117", foreground="#c9d1d9",
+            font=("Consolas", 11), background="#0d1117", foreground="#c9d1d9",
             borderwidth=0, highlightthickness=0,
         )
         self._disasm_text.pack(fill="both", expand=True)
@@ -166,8 +173,8 @@ class DilipaApp(tk.Tk):
         tab_c = ttk.Frame(self._nb, padding=6)
         self._nb.add(tab_c, text="伪 C")
         self._pseudo_text = scrolledtext.ScrolledText(
-            tab_c, wrap="word", state="disabled",
-            font=("Consolas", 11), background="#161b22", foreground="#e6edf3",
+            tab_c, wrap="none", state="disabled",
+            font=("Consolas", 12), background="#161b22", foreground="#e6edf3",
             borderwidth=0, highlightthickness=0,
         )
         self._pseudo_text.pack(fill="both", expand=True)
@@ -202,9 +209,9 @@ class DilipaApp(tk.Tk):
         return tree
 
     def _apply_theme(self) -> None:
-        """Clam 主题 + 统一字体与按钮层级。"""
+        """Clam 主题 + 统一字体与按钮层级 (字号整体放大, 便于阅读)."""
         try:
-            self.tk.call("tk", "scaling", 1.15)
+            self.tk.call("tk", "scaling", 1.3)
         except tk.TclError:
             pass
         style = ttk.Style(self)
@@ -212,17 +219,17 @@ class DilipaApp(tk.Tk):
             style.theme_use("clam")
         except tk.TclError:
             pass
-        style.configure(".", font=("Segoe UI", 9))
-        style.configure("TButton", padding=(10, 5))
-        style.configure("Accent.TButton", padding=(12, 5), font=("Segoe UI", 9, "bold"))
-        style.configure("Treeview", font=("Segoe UI", 9), rowheight=25,
+        style.configure(".", font=("Segoe UI", 10))
+        style.configure("TButton", padding=(11, 6), font=("Segoe UI", 10))
+        style.configure("Accent.TButton", padding=(13, 6), font=("Segoe UI", 10, "bold"))
+        style.configure("Treeview", font=("Segoe UI", 10), rowheight=29,
                         background="white", fieldbackground="white")
-        style.configure("Treeview.Heading", font=("Segoe UI", 9, "bold"),
+        style.configure("Treeview.Heading", font=("Segoe UI", 10, "bold"),
                         background="#eef2f7", relief="flat")
         style.map("Treeview.Heading", background=[("active", "#e2e8f0")])
         style.map("Treeview", background=[("selected", "#cfe3ff")],
                   foreground=[("selected", "#0b1a2b")])
-        style.configure("TLabelframe.Label", font=("Segoe UI", 9, "bold"), foreground="#33475b")
+        style.configure("TLabelframe.Label", font=("Segoe UI", 10, "bold"), foreground="#33475b")
 
     # ── 事件处理 ──────────────────────────────────────────────
     def _on_open(self) -> None:
@@ -258,14 +265,20 @@ class DilipaApp(tk.Tk):
         self._reset_panels()
 
     def _on_analyze(self) -> None:
-        if not self.current_path:
+        if not self.current_path or self._scanning:
             return
+        self._scanning = True
+        self._btn_analyze.config(state="disabled")
         self._status_var.set("正在扫描…")
-        self.update_idletasks()
-        threading.Thread(target=self._run_analyze, args=(self.current_path, self.current_kind),
-                         daemon=True).start()
+        threading.Thread(
+            target=self._worker_scan,
+            args=(self.current_path, self.current_kind),
+            daemon=True,
+        ).start()
+        self._start_poll()
 
-    def _run_analyze(self, path: str, kind: str | None) -> None:
+    def _worker_scan(self, path: str, kind: str | None) -> None:
+        """后台线程: 只做计算, 结果放进队列; 绝不在子线程碰任何控件."""
         try:
             if kind == "pe":
                 report = scan_pe(path, with_instructions=True)
@@ -274,28 +287,64 @@ class DilipaApp(tk.Tk):
                 report = _scan_one(path, with_instructions=True)
                 info = parse_elf(path)
         except PeFormatError as e:
-            self._fail("PE 解析失败", str(e))
+            self._ui_q.put(("err", "PE 解析失败", str(e)))
             return
         except UnsupportedArchError as e:
-            self._fail("架构暂不支持",
-                       f"{e}\n\n可改用 Ghidra / radare2 反汇编；"
-                       f"或用 samples/test-minimal.elf 验证工具流程。")
+            self._ui_q.put(("err", "架构暂不支持",
+                            f"{e}\n\n可改用 Ghidra / radare2 反汇编；"
+                            f"或用 samples/test-minimal.elf 验证工具流程。"))
             return
         except RuntimeError as e:
-            self._fail("扫描失败", str(e))
+            self._ui_q.put(("err", "扫描失败", str(e)))
             return
-        except Exception as e:  # noqa: BLE001 — GUI 必须兜住任何异常, 否则线程静默死亡
-            self._fail("扫描失败", f"{type(e).__name__}: {e}")
+        except Exception as e:  # noqa: BLE001 — 后台线程必须兜住异常, 否则静默死亡
+            self._ui_q.put(("err", "扫描失败", f"{type(e).__name__}: {e}"))
             return
+        self._ui_q.put(("scan_ok", report, info))
 
-        self._report = report
-        self.current_info = info
+    def _start_poll(self) -> None:
+        if not self._polling:
+            self._polling = True
+            self.after(80, self._poll)
 
-        self.after(0, self._render_all, report)
+    def _poll(self) -> None:
+        """主线程: 消费后台结果并更新 UI."""
+        try:
+            msg = self._ui_q.get_nowait()
+        except queue.Empty:
+            self.after(80, self._poll)
+            return
+        self._polling = False
+        tag = msg[0]
+
+        if tag == "scan_ok":
+            _, report, info = msg
+            self._report = report
+            self.current_info = info
+            self._scanning = False
+            self._btn_analyze.config(state="normal")
+            try:
+                self._render_all(report)
+            except Exception as e:  # noqa: BLE001 — 渲染失败必须让用户看见
+                self._status_var.set(f"渲染失败: {type(e).__name__}: {e}")
+                messagebox.showerror("渲染失败", f"{type(e).__name__}: {e}")
+        elif tag == "err":
+            _, title, detail = msg
+            self._scanning = False
+            self._btn_analyze.config(state="normal")
+            self._status_var.set(f"{title}: {detail.splitlines()[0]}")
+            messagebox.showerror(title, detail)
+        elif tag == "prove_ok":
+            _, result, call, cap = msg
+            self._prove_done(result, None, call, cap)
+        elif tag == "prove_err":
+            _, err = msg
+            self._prove_done(None, err)
 
     def _fail(self, title: str, detail: str) -> None:
-        self.after(0, lambda: messagebox.showerror(title, detail))
-        self.after(0, lambda: self._status_var.set(f"{title}: {detail.splitlines()[0]}"))
+        """主线程调用 (保留给直接调用的场景)."""
+        self._status_var.set(f"{title}: {detail.splitlines()[0]}")
+        messagebox.showerror(title, detail)
 
     def _on_row_double_click(self, event) -> None:
         tree = event.widget
@@ -355,7 +404,8 @@ class DilipaApp(tk.Tk):
         payload = b"A" * max(64, cap * 2)
         self._status_var.set(f"正在动态验证 {call['target_func']} @ {call['address']} …")
         self._btn_prove.config(state="disabled")
-        threading.Thread(target=self._run_prove, args=(call, cap, payload), daemon=True).start()
+        threading.Thread(target=self._worker_prove, args=(call, cap, payload), daemon=True).start()
+        self._start_poll()
 
     def _selected_call(self) -> dict | None:
         for tree, mapping in ((self._tree, self._row_call), (self._all_tree, self._all_row_call)):
@@ -364,11 +414,12 @@ class DilipaApp(tk.Tk):
                 return mapping.get(sel[0])
         return None
 
-    def _run_prove(self, call: dict, cap: int, payload: bytes) -> None:
+    def _worker_prove(self, call: dict, cap: int, payload: bytes) -> None:
+        """后台线程: 只跑模拟, 结果入队."""
         try:
             from .emulate import ElfEmulator, EmulationError
         except ImportError as e:
-            self.after(0, lambda e=e: self._prove_done(None, f"缺少 unicorn: {e}"))
+            self._ui_q.put(("prove_err", f"缺少 unicorn: {e}"))
             return
 
         try:
@@ -390,13 +441,13 @@ class DilipaApp(tk.Tk):
             emu = ElfEmulator(self.current_path, payload, capacity=cap)
             result = emu.run(entry, addr, call["target_func"], intercept=True)
         except EmulationError as e:
-            self.after(0, lambda e=e: self._prove_done(None, f"无法建立执行镜像: {e}"))
+            self._ui_q.put(("prove_err", f"无法建立执行镜像: {e}"))
             return
         except Exception as e:  # noqa: BLE001
-            self.after(0, lambda e=e: self._prove_done(None, f"{type(e).__name__}: {e}"))
+            self._ui_q.put(("prove_err", f"{type(e).__name__}: {e}"))
             return
 
-        self.after(0, lambda: self._prove_done(result, None, call, cap))
+        self._ui_q.put(("prove_ok", result, call, cap))
 
     def _prove_done(self, result, error: str | None, call: dict | None = None,
                     cap: int | None = None) -> None:
@@ -438,20 +489,31 @@ class DilipaApp(tk.Tk):
             "void lifted_function() {",
         ]
         dangerous = report.get("dangerous") or []
-        if dangerous:
-            for c in dangerous:
-                hint = f"   // 建议: {c['safe_alt']}" if c.get("safe_alt") else ""
-                lines.append(
-                    f"  [危险] {c['target_func']}(...);"
-                    f"   // {c['address']} @ {c.get('section') or '?'}{hint}"
-                )
+        calls = report.get("calls") or []
+        if not calls:
+            lines.append("  // 未识别到任何调用")
         else:
-            calls = (report.get("calls") or [])[:50]
-            lines.append("  // 未发现危险调用, 以下是前 50 条普通调用")
-            for c in calls:
-                lines.append(
-                    f"  {c['target_func']}(...);   // {c['address']} @ {c.get('section') or '?'}"
-                )
+            limit = 500
+            if not dangerous:
+                lines.append("  // 本文件未发现危险函数, 以下为全部调用清单")
+            lines.append(
+                f"  // 共 {len(calls)} 处调用, 展示前 {min(limit, len(calls))} 条"
+                f" (危险行标红)"
+            )
+            for c in calls[:limit]:
+                sec = c.get("section") or "?"
+                addr = c.get("address", "")
+                func = c.get("target_func") or "(未解析)"
+                if c.get("is_dangerous"):
+                    hint = f"   // 建议: {c['safe_alt']}" if c.get("safe_alt") else ""
+                    lines.append(
+                        f"  [危险] {func}(...);   // {addr} @ {sec}{hint}"
+                    )
+                else:
+                    lines.append(f"         {func}(...);   // {addr} @ {sec}")
+            if len(calls) > limit:
+                lines.append(f"  // ... 其余 {len(calls) - limit} 条省略, "
+                             f"见「全部调用」表或导出 JSON")
         lines.append("}")
         return "\n".join(lines)
 
@@ -529,7 +591,9 @@ class DilipaApp(tk.Tk):
         elif calls:
             hint = " · 未发现危险函数"
         else:
-            hint = " · 未解析到任何调用"
+            hint = " · 未解析到任何调用 (可能是 .NET/加壳/非原生代码)"
+        if report.get("dotnet"):
+            hint += " · 注意: .NET 托管程序, 反汇编仅供参考"
         self._status_var.set(
             f"完成 — 文件类型 {report.get('e_type')} · 架构 {report.get('arch')}/{report.get('bits')}位"
             f" · 指令 {report.get('instruction_count')} 条"
@@ -553,6 +617,10 @@ class DilipaApp(tk.Tk):
         add("基本信息\n", "title")
         add(f"  类型:   {report.get('e_type')}\n")
         add(f"  架构:   {report.get('arch')} ({report.get('bits')}-bit, {report.get('endian')})\n")
+        if report.get("dotnet"):
+            add("  托管:   是 (.NET / IL)\n", "warn")
+            add("          .text 是 IL 字节码, x86 反汇编\n", "warn")
+            add("          结果仅供参考, 危险判定可能失真\n", "warn")
         add(f"  入口:   {report.get('entry')}\n")
         sections = report.get("scanned_sections") or []
         add(f"  扫描段: {', '.join(sections) if sections else '(无)'}\n")
