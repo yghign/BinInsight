@@ -35,6 +35,7 @@ from .patch_backend import (
 from .guard import apply_guard_patch
 from .wrapper import WrapperError, WrapperSpec, verify_wrapper_encoding, capacity_from_wrapper, CAPACITY_IMM_OFFSET
 from .sarif import to_sarif
+from .report import render_html, summarize
 
 # x86-64 的 `jmp qword ptr [rip+disp32]` 共 6 字节, 与 PLT stub 同形
 JMP_RIP_SIZE = 6
@@ -184,9 +185,15 @@ def _emit_report(report: dict, output: str, fmt: str, quiet: bool = False) -> No
         doc = to_sarif([report], __version__)
         with open(output, "w", encoding="utf-8") as f:
             json.dump(doc, f, indent=2, ensure_ascii=False)
-    elif fmt == "json":
+    elif fmt == "html":
         with open(output, "w", encoding="utf-8") as f:
-            json.dump(report, f, indent=2, ensure_ascii=False)
+            f.write(render_html([report], __version__))
+    elif fmt == "json":
+        rep = dict(report)
+        rep.pop("_instructions", None)
+        rep["summary"] = summarize(rep)
+        with open(output, "w", encoding="utf-8") as f:
+            json.dump(rep, f, indent=2, ensure_ascii=False)
     else:  # text: 只打印, 不写文件
         return
 
@@ -221,9 +228,9 @@ def _print_report(report: dict) -> None:
 )
 @click.option(
     "--format", "fmt",
-    type=click.Choice(["json", "sarif", "text"]),
+    type=click.Choice(["json", "sarif", "html", "text"]),
     default="json",
-    help="输出格式: json(默认) / sarif(GitHub Code Scanning) / text(仅终端)",
+    help="输出格式: json(默认) / sarif(CI) / html(可视化报告) / text(仅终端)",
 )
 def analyze(elf: str, output: str | None, fmt: str) -> None:
     # PE 文件走独立命令, 避免 pyelftools 抛出难以理解的解析错误
@@ -246,7 +253,7 @@ def analyze(elf: str, output: str | None, fmt: str) -> None:
         click.echo(f"[!] {e}", err=True)
         sys.exit(1)
 
-    ext = {"json": "json", "sarif": "sarif", "text": ""}[fmt]
+    ext = {"json": "json", "sarif": "sarif", "html": "html", "text": ""}[fmt]
     if output is None:
         output = f"dilipa-report.{ext}" if ext else ""
 
@@ -273,9 +280,9 @@ def _is_elf_file(path: Path) -> bool:
 @main.command("scan-dir", help="递归扫描目录下所有 ELF, 汇总危险调用 (固件解包目录)")
 @click.argument("directory", type=click.Path(exists=True, file_okay=False))
 @click.option("--output", "-o", type=click.Path(), default=None,
-              help="汇总输出路径 (默认 dilipa-dir-report.json / .sarif; text 不写文件)")
-@click.option("--format", "fmt", type=click.Choice(["text", "json", "sarif"]),
-              default="text", help="输出格式: text(默认) / json / sarif")
+              help="汇总输出路径 (默认 dilipa-dir-report.json / .sarif / .html; text 不写文件)")
+@click.option("--format", "fmt", type=click.Choice(["text", "json", "sarif", "html"]),
+              default="text", help="输出格式: text(默认) / json / sarif / html")
 @click.option("--cwe", "cwe_filter", default=None,
               help="只统计指定 CWE, 如 CWE-120")
 def scan_dir(directory: str, output: str | None, fmt: str, cwe_filter: str | None) -> None:
@@ -349,23 +356,31 @@ def scan_dir(directory: str, output: str | None, fmt: str, cwe_filter: str | Non
     if fmt == "text":
         return
     if output is None:
-        output = "dilipa-dir-report.json" if fmt == "json" else "dilipa-dir-report.sarif"
+        ext = {"json": "json", "sarif": "sarif", "html": "html"}[fmt]
+        output = f"dilipa-dir-report.{ext}"
+
+    # --cwe 过滤同样作用于 sarif / html (只保留命中的 findings)
+    src = reports
+    if cwe_filter:
+        src = []
+        for r in reports:
+            r2 = dict(r)
+            r2["dangerous"] = [d for d in r["dangerous"] if d.get("cwe") == cwe_filter]
+            src.append(r2)
 
     if fmt == "sarif":
-        src = reports
-        if cwe_filter:
-            src = []
-            for r in reports:
-                r2 = dict(r)
-                r2["dangerous"] = [d for d in r["dangerous"] if d.get("cwe") == cwe_filter]
-                src.append(r2)
         doc = to_sarif(src, __version__)
         with open(output, "w", encoding="utf-8") as f:
             json.dump(doc, f, indent=2, ensure_ascii=False)
+    elif fmt == "html":
+        with open(output, "w", encoding="utf-8") as f:
+            f.write(render_html(src, __version__))
     else:
         with open(output, "w", encoding="utf-8") as f:
             json.dump(summary, f, indent=2, ensure_ascii=False)
     click.echo(f"[✓] 汇总报告: {output}")
+    if fmt == "html":
+        click.echo("    提示: HTML 可直接用浏览器打开或打印")
 
 
 # ── scan-pe ─────────────────────────────────────────────────
@@ -374,8 +389,8 @@ def scan_dir(directory: str, output: str | None, fmt: str, cwe_filter: str | Non
 @click.argument("pe", type=click.Path(exists=True))
 @click.option("--output", "-o", type=click.Path(), default=None,
               help="输出路径 (默认 dilipa-pe-report.json / .sarif; text 不写文件)")
-@click.option("--format", "fmt", type=click.Choice(["text", "json", "sarif"]),
-              default="text", help="输出格式: text(默认) / json / sarif")
+@click.option("--format", "fmt", type=click.Choice(["text", "json", "sarif", "html"]),
+              default="text", help="输出格式: text(默认) / json / sarif / html")
 def scan_pe_cmd(pe: str, output: str | None, fmt: str) -> None:
     from .pe_scan import scan_pe
     from .pe_parser import PeFormatError
@@ -401,16 +416,11 @@ def scan_pe_cmd(pe: str, output: str | None, fmt: str) -> None:
     if fmt == "text":
         return
     if output is None:
-        output = "dilipa-pe-report.json" if fmt == "json" else "dilipa-pe-report.sarif"
-
-    if fmt == "sarif":
-        doc = to_sarif([report], __version__)
-        with open(output, "w", encoding="utf-8") as f:
-            json.dump(doc, f, indent=2, ensure_ascii=False)
-    else:
-        with open(output, "w", encoding="utf-8") as f:
-            json.dump(report, f, indent=2, ensure_ascii=False)
-    click.echo(f"[✓] 报告: {output}")
+        ext = {"json": "json", "sarif": "sarif", "html": "html"}[fmt]
+        output = f"dilipa-pe-report.{ext}"
+    _emit_report(report, output, fmt)
+    if fmt == "html":
+        click.echo("    提示: HTML 可直接用浏览器打开或打印")
 
 
 # ── lift ─────────────────────────────────────────────────────

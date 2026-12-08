@@ -25,6 +25,7 @@ from .disassembler import UnsupportedArchError
 from .elf_parser import parse_elf
 from .pe_parser import PeFormatError
 from .pe_scan import scan_pe
+from .report import render_html, summarize
 from .sarif import to_sarif
 
 
@@ -119,6 +120,10 @@ class DilipaApp(tk.Tk):
             toolbar, text="导出 SARIF", command=self._on_export_sarif, state="disabled"
         )
         self._btn_sarif.pack(side="left", padx=(6, 0))
+        self._btn_html = ttk.Button(
+            toolbar, text="导出 HTML", command=self._on_export_html, state="disabled"
+        )
+        self._btn_html.pack(side="left", padx=(6, 0))
 
         # ── 主体 ──
         body = ttk.Frame(self, padding=(12, 0, 12, 6))
@@ -265,7 +270,7 @@ class DilipaApp(tk.Tk):
         self.title(f"{APP_TITLE} — {Path(path).name}")
 
         for btn in (self._btn_analyze, self._btn_pseudo, self._btn_json, self._btn_sarif,
-                    self._btn_prove):
+                    self._btn_prove, self._btn_html):
             btn.config(state="normal")
         self._status_var.set(
             f"已加载 {Path(path).name} ({kind.upper()}) — 点击「扫描」开始"
@@ -539,6 +544,7 @@ class DilipaApp(tk.Tk):
     def _clean_report(self) -> dict:
         rep = dict(self._report or {})
         rep.pop("_instructions", None)
+        rep["summary"] = summarize(rep)
         return rep
 
     def _on_export_json(self) -> None:
@@ -577,6 +583,29 @@ class DilipaApp(tk.Tk):
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(doc, f, indent=2, ensure_ascii=False)
             messagebox.showinfo("导出成功", f"已保存 SARIF 到 {path}\n可导入 GitHub Code Scanning / VSCode")
+        except Exception as e:  # noqa: BLE001
+            messagebox.showerror("导出失败", str(e))
+
+    def _on_export_html(self) -> None:
+        if not self._report:
+            messagebox.showinfo("提示", "请先扫描")
+            return
+        path = filedialog.asksaveasfilename(
+            title="导出 HTML 报告",
+            defaultextension=".html",
+            initialfile="dilipa-report.html",
+            filetypes=[("HTML", "*.html"), ("所有文件", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            doc = render_html([self._clean_report()], __version__)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(doc)
+            messagebox.showinfo(
+                "导出成功",
+                f"已保存到 {path}\n可直接用浏览器打开或打印（报告自包含，无外部依赖）",
+            )
         except Exception as e:  # noqa: BLE001
             messagebox.showerror("导出失败", str(e))
 
