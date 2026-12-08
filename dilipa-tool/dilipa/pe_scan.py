@@ -12,6 +12,9 @@ PE 与 ELF 的调用形态差异:
 """
 from __future__ import annotations
 
+import ctypes
+from functools import lru_cache
+
 from capstone import Cs, CS_ARCH_X86, CS_MODE_32, CS_MODE_64
 from capstone.x86 import X86_OP_MEM, X86_REG_RIP, X86_REG_EIP
 
@@ -20,6 +23,36 @@ from .danger_funcs import (
     DANGER_NAMES, safe_replace, cwe_of, category_of, is_prove_supported,
 )
 from .pe_parser import PeInfo, PeSection, parse_pe
+
+# dbghelp UnDecorateSymbolName 的标志:
+#   NO_ACCESS_SPECIFIERS(0x80) | NO_MEMBER_TYPE(0x200)
+#   | NO_MS_KEYWORDS(0x2) | NO_FUNCTION_RETURNS(0x4)
+# 目标是把 "public: __cdecl QString::QString(char const * __ptr64) __ptr64"
+# 精简成 "QString::QString(char const *)".
+_UNDNAME_FLAGS = 0x0080 | 0x0200 | 0x0002 | 0x0004
+
+
+@lru_cache(maxsize=4096)
+def demangle_msvc(name: str) -> str:
+    """MSVC C++ 修饰名 → 可读签名.
+
+    例: ??0QString@@QEAA@PEBD@Z → QString::QString(char const *)
+    非修饰名 (CreateFileW 等) 或非 Windows 环境原样返回.
+    """
+    if not name.startswith("?"):
+        return name
+    try:
+        from ctypes import wintypes
+        fn = ctypes.WinDLL("dbghelp.dll").UnDecorateSymbolName
+        fn.argtypes = [wintypes.LPCSTR, wintypes.LPSTR, wintypes.DWORD, wintypes.DWORD]
+        fn.restype = wintypes.DWORD
+        buf = ctypes.create_string_buffer(2048)
+        rc = fn(name.encode("ascii", "replace"), buf, 2048, _UNDNAME_FLAGS)
+        if rc:
+            return buf.value.decode("utf-8", "replace")
+    except Exception:  # noqa: BLE001 — 非 Windows / 缺 dbghelp 时保持原名
+        pass
+    return name
 
 
 def _mem_call_target(insn, bits: int) -> int | None:
@@ -41,6 +74,7 @@ def _make_call(func: str, addr: int, target: int, sec: PeSection, info: PeInfo) 
     return {
         "address": hex(addr),
         "target_func": func,
+        "target_func_display": demangle_msvc(func),   # C++ 修饰名的可读形式
         "target_addr": hex(target),
         "is_dangerous": dangerous,
         "safe_alt": safe_replace(func) if dangerous else None,

@@ -82,3 +82,11 @@ def test_render_html_empty_report():
     doc = render_html([], "1.0")
     assert "<!DOCTYPE html>" in doc
     assert "未发现危险调用" in doc
+
+
+def test_render_html_uses_demangled_name():
+    """PE 的 C++ 修饰名应展示 demangle 后的可读签名."""
+    rep = _report(func="??0QString@@QEAA@PEBD@Z")
+    rep["dangerous"][0]["target_func_display"] = "QString::QString(char const *)"
+    doc = render_html([rep], "1.0")
+    assert "QString::QString(char const *)" in doc

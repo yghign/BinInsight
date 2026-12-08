@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from dilipa.pe_parser import parse_pe, PeFormatError
-from dilipa.pe_scan import _mem_call_target, scan_pe
+from dilipa.pe_scan import _mem_call_target, scan_pe, demangle_msvc
 
 _NOTEPAD = Path(r"C:\Windows\System32\notepad.exe")
 _NOTEPAD32 = Path(r"C:\Windows\SysWOW64\notepad.exe")
@@ -117,3 +117,29 @@ def test_dotnet_flag_false_for_native():
     info = parse_pe(str(_NOTEPAD))
     assert info.is_dotnet is False
     assert scan_pe(str(_NOTEPAD))["dotnet"] is False
+
+
+def test_demangle_msvc():
+    """C++ 修饰名应还原成可读签名; 非修饰名保持原样."""
+    if sys.platform != "win32":
+        return
+    assert demangle_msvc("CreateFileW") == "CreateFileW"
+
+    d = demangle_msvc("??0QString@@QEAA@PEBD@Z")
+    assert "QString::QString" in d, d
+    assert "public:" not in d, d          # 冗余访问修饰前缀已去掉
+    assert "__ptr64" not in d, d
+
+    d2 = demangle_msvc("?isEmpty@QString@@QEBA_NXZ")
+    assert "QString::isEmpty" in d2, d2
+
+
+def test_scan_pe_provides_display_name():
+    """scan_pe 的每条 call 都要带 target_func_display (GUI/HTML 展示用)."""
+    if not _NOTEPAD.exists():
+        return
+    rep = scan_pe(str(_NOTEPAD))
+    assert rep["calls"]
+    for c in rep["calls"][:50]:
+        assert "target_func_display" in c, c
+        assert c["target_func_display"]

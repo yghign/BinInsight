@@ -51,11 +51,12 @@ def _uri(path: str) -> str:
 
 def _result(target: str, call: dict) -> dict:
     func = call.get("target_func") or "unknown"
+    func_disp = call.get("target_func_display") or func
     cwe = call.get("cwe") or ""
     alt = call.get("safe_alt") or ""
     level = _LEVEL_MAP.get(call.get("risk_level") or "none", "note")
 
-    msg = f"危险调用 {func}"
+    msg = f"危险调用 {func_disp}"
     if cwe:
         msg += f" ({cwe})"
     if alt:
@@ -66,7 +67,7 @@ def _result(target: str, call: dict) -> dict:
         region["byteOffset"] = int(call["file_offset"])
 
     return {
-        "ruleId": f"DILIPA-{func}",
+        "ruleId": f"DILIPA-{func}",      # 必须与 rules 表里的 id 一致 (用原始名)
         "level": level,
         "message": {"text": msg},
         "locations": [{
@@ -78,6 +79,7 @@ def _result(target: str, call: dict) -> dict:
         "properties": {
             "address": call.get("address"),
             "section": call.get("section"),
+            "func": func,
             "cwe": cwe,
             "category": call.get("category"),
             "stackCapacity": call.get("stack_capacity"),

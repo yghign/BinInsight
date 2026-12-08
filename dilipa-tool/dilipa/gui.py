@@ -57,6 +57,11 @@ def _detect_kind(path: str) -> str | None:
     return None
 
 
+def _call_name(call: dict) -> str:
+    """优先展示 demangle 后的函数名 (PE 的 C++ 修饰名 → 可读签名)."""
+    return call.get("target_func_display") or call.get("target_func") or "(未解析)"
+
+
 class DilipaApp(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
@@ -527,7 +532,7 @@ class DilipaApp(tk.Tk):
             for c in calls[:limit]:
                 sec = c.get("section") or "?"
                 addr = c.get("address", "")
-                func = c.get("target_func") or "(未解析)"
+                func = _call_name(c)
                 if c.get("is_dangerous"):
                     hint = f"   // 建议: {c['safe_alt']}" if c.get("safe_alt") else ""
                     lines.append(
@@ -745,7 +750,7 @@ class DilipaApp(tk.Tk):
                 tags.append("odd")
             iid = tree.insert("", "end", tags=tuple(tags), values=(
                 c.get("address", ""),
-                c.get("target_func", ""),
+                _call_name(c),
                 c.get("cwe") or "",
                 risk,
                 c.get("section") or "",
@@ -766,7 +771,7 @@ class DilipaApp(tk.Tk):
                 tags.append("odd")
             iid = tree.insert("", "end", tags=tuple(tags), values=(
                 c.get("address", ""),
-                c.get("target_func") or "(未解析)",
+                _call_name(c),
                 c.get("section") or "",
                 c.get("cwe") or "—",
                 "危险" if c.get("is_dangerous") else "非危险",

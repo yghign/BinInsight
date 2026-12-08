@@ -39,6 +39,11 @@ def _e(text) -> str:
     return html.escape(str(text), quote=True)
 
 
+def _call_name(c: dict) -> str:
+    """优先展示 demangle 后的函数名 (PE 的 C++ 修饰名 → 可读签名)."""
+    return c.get("target_func_display") or c.get("target_func") or ""
+
+
 def _badge(dangerous_count: int) -> str:
     if dangerous_count:
         return f'<span class="badge danger">发现 {dangerous_count} 处危险调用</span>'
@@ -80,7 +85,7 @@ def _danger_table(dangerous: list[dict]) -> str:
         rows.append(
             "<tr>"
             f'<td class="mono">{_e(c.get("address", ""))}</td>'
-            f'<td class="mono"><b>{_e(c.get("target_func") or "")}</b></td>'
+            f'<td class="mono"><b>{_e(_call_name(c))}</b></td>'
             f'<td class="mono">{_e(c.get("cwe") or "—")}</td>'
             f'<td class="center">{_e(risk)}</td>'
             f'<td class="mono">{_e(c.get("section") or "—")}</td>'
@@ -104,7 +109,7 @@ def _all_calls_table(calls: list[dict]) -> str:
         rows.append(
             "<tr>"
             f'<td class="mono">{_e(c.get("address", ""))}</td>'
-            f'<td class="mono">{_e(c.get("target_func") or "(未解析)")}</td>'
+            f'<td class="mono">{_e(_call_name(c) or "(未解析)")}</td>'
             f'<td class="mono">{_e(c.get("section") or "—")}</td>'
             f'<td class="mono">{_e(c.get("cwe") or "—")}</td>'
             f'<td class="center {cls}">{_e(mark)}</td>'
