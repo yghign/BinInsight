@@ -162,15 +162,29 @@ export default function LearningMap({ items }: { items: LibraryListItem[] }) {
         </Link>
       )}
 
-      <div
-        className="relative rounded-xl border border-[var(--border)] bg-[var(--bg-soft)] p-4 md:p-6"
-        style={{
-          backgroundImage:
-            'linear-gradient(to right, var(--border-soft) 1px, transparent 1px), linear-gradient(to bottom, var(--border-soft) 1px, transparent 1px)',
-          backgroundSize: '56px 56px',
-        }}
-      >
-        <div className="grid gap-4 md:grid-cols-12 md:items-start">
+      <div className="relative rounded-xl border border-[var(--border)] p-4 md:p-6">
+        <svg
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 h-full w-full"
+          viewBox="0 0 1200 1600"
+          preserveAspectRatio="none"
+        >
+          <defs>
+            <filter id="map-blend" x="-18%" y="-18%" width="136%" height="136%">
+              <feGaussianBlur stdDeviation="26" />
+            </filter>
+          </defs>
+          <g filter="url(#map-blend)" fill="var(--brand-500)" fillOpacity={0.08}>
+            <ellipse cx="250" cy="250" rx="310" ry="210" />
+            <ellipse cx="880" cy="285" rx="390" ry="215" />
+            <ellipse cx="200" cy="645" rx="280" ry="200" />
+            <ellipse cx="600" cy="700" rx="260" ry="205" />
+            <ellipse cx="1000" cy="640" rx="290" ry="195" />
+            <ellipse cx="250" cy="1120" rx="330" ry="230" />
+            <ellipse cx="880" cy="1270" rx="410" ry="260" />
+          </g>
+        </svg>
+        <div className="relative z-[1] grid gap-4 md:grid-cols-12 md:items-start">
         {ZONES.map((zone) => {
           const total = zone.chapters.reduce((n, ch) => n + (byChapter.get(ch)?.length ?? 0), 0);
           return (
@@ -178,29 +192,12 @@ export default function LearningMap({ items }: { items: LibraryListItem[] }) {
               key={zone.key}
               aria-label={zone.name}
               className={clsx(
-                'group relative overflow-hidden p-6 pb-4',
+                'group relative p-6 pb-4',
                 'transition-colors duration-200 md:p-8 md:pb-6',
                 zone.layout
               )}
               style={{ ['--zone' as string]: zone.accent }}
             >
-              <svg
-                aria-hidden="true"
-                className="pointer-events-none absolute inset-0 h-full w-full opacity-100 transition-opacity duration-200 group-hover:opacity-100"
-                viewBox="0 0 100 100"
-                preserveAspectRatio="none"
-              >
-                <path
-                  d={zone.blob}
-                  fill="var(--zone)"
-                  fillOpacity={0.07}
-                  stroke="var(--zone)"
-                  strokeOpacity={0.28}
-                  strokeWidth={1}
-                  strokeDasharray="5 5"
-                  vectorEffect="non-scaling-stroke"
-                />
-              </svg>
               <header className="relative z-[1] mb-4 flex flex-wrap items-baseline gap-x-2 gap-y-1 opacity-100 transition-opacity duration-200 md:opacity-0 md:group-hover:opacity-100">
                 <h3 className="u-eyebrow !mb-0 !text-[11px]" style={{ color: 'var(--zone)' }}>
                   {zone.name}
