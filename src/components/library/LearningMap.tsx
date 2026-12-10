@@ -42,10 +42,8 @@ const ZONES: Zone[] = [
     chapters: [1, 6],
     layout: 'md:col-start-1 md:col-span-5',
     pts: [
-      [0, 0], [160, 45], [340, 8], [500, 0],
-      [530, 150], [470, 300], [500, 450],
-      [400, 520], [300, 450], [150, 510], [0, 440],
-      [12, 220],
+      [0, 0], [200, 50], [500, 0], [550, 140], [460, 290], [500, 430],
+      [300, 530], [150, 480], [0, 430], [14, 215],
     ],
   },
   {
@@ -56,10 +54,9 @@ const ZONES: Zone[] = [
     chapters: [3, 4],
     layout: 'md:col-start-6 md:col-span-7 md:mt-12',
     pts: [
-      [500, 0], [660, 42], [840, 10], [1020, 40], [1200, 0],
-      [1188, 230], [1200, 460],
-      [1050, 450], [900, 520], [750, 455], [600, 525], [500, 450],
-      [470, 300], [530, 150],
+      [500, 0], [800, 45], [1200, 0], [1186, 240], [1200, 470],
+      [1050, 435], [900, 530], [750, 440], [600, 545], [500, 430],
+      [460, 290], [550, 140],
     ],
   },
   {
@@ -70,10 +67,8 @@ const ZONES: Zone[] = [
     chapters: [2, 8],
     layout: 'md:col-start-1 md:col-span-3 md:mt-2',
     pts: [
-      [0, 440], [150, 510], [300, 450],
-      [270, 700], [330, 880], [300, 1110],
-      [150, 1050], [0, 1120],
-      [10, 780],
+      [0, 430], [150, 480], [300, 530], [255, 700], [345, 890], [300, 1040],
+      [150, 1050], [0, 1140], [12, 780],
     ],
   },
   {
@@ -84,10 +79,8 @@ const ZONES: Zone[] = [
     chapters: [7, 5],
     layout: 'md:col-start-4 md:col-span-3 md:mt-16',
     pts: [
-      [300, 450], [400, 520], [500, 450], [600, 525],
-      [630, 720], [570, 920], [600, 1045],
-      [500, 1130], [400, 1050], [300, 1110],
-      [330, 880], [270, 700],
+      [300, 530], [500, 430], [600, 545], [650, 730], [555, 920], [600, 1035],
+      [500, 1090], [400, 1150], [300, 1040], [345, 890], [255, 700],
     ],
   },
   {
@@ -98,10 +91,10 @@ const ZONES: Zone[] = [
     chapters: [10, 9],
     layout: 'md:col-start-7 md:col-span-6 md:mt-4',
     pts: [
-      [600, 525], [750, 455], [900, 520], [1050, 450], [1200, 460],
-      [1185, 760], [1200, 1110],
-      [1050, 1110], [900, 1045], [750, 1115], [600, 1045],
-      [570, 920], [630, 720],
+      [600, 545], [750, 440], [900, 530], [1050, 435], [1200, 470],
+      [1186, 760], [1200, 1120],
+      [1050, 1130], [900, 1040], [750, 1140], [600, 1035],
+      [555, 920], [650, 730],
     ],
   },
   {
@@ -112,10 +105,9 @@ const ZONES: Zone[] = [
     chapters: [11, 12],
     layout: 'md:col-start-1 md:col-span-4 md:mt-10',
     pts: [
-      [0, 1120], [150, 1050], [300, 1110], [400, 1050],
-      [370, 1200], [430, 1420], [400, 1600],
-      [340, 1595], [160, 1560], [0, 1600],
-      [10, 1350],
+      [0, 1140], [150, 1050], [300, 1040], [400, 1150],
+      [345, 1300], [455, 1440], [400, 1600],
+      [200, 1550], [0, 1600], [10, 1370],
     ],
   },
   {
@@ -126,10 +118,10 @@ const ZONES: Zone[] = [
     chapters: [13, 14, 15, 16],
     layout: 'md:col-start-5 md:col-span-8 md:mt-24',
     pts: [
-      [400, 1050], [500, 1130], [600, 1045], [750, 1115], [900, 1045], [1050, 1110], [1200, 1110],
-      [1190, 1350], [1200, 1600],
-      [1020, 1558], [840, 1590], [660, 1555], [400, 1600],
-      [430, 1420], [370, 1200],
+      [400, 1150], [500, 1090], [600, 1035], [750, 1140], [900, 1040], [1050, 1130], [1200, 1120],
+      [1186, 1360], [1200, 1600],
+      [1000, 1590], [700, 1540], [400, 1600],
+      [455, 1440], [345, 1300],
     ],
   },
 ];
@@ -190,24 +182,41 @@ export default function LearningMap({ items }: { items: LibraryListItem[] }) {
         </Link>
       )}
 
-      <div className="relative overflow-hidden rounded-xl border border-[var(--border)] p-4 md:p-6">
-        {/* 拼接多边形：相邻块共享顶点，严格无缝 */}
+      <div className="relative -mx-5 overflow-hidden p-3 sm:-mx-8 md:p-5">
+        {/* 拼接曲线：相邻块共享点序列，严格无缝；feDisplacementMap 加手绘抖动 */}
         <svg
           aria-hidden="true"
           className="pointer-events-none absolute inset-0 h-full w-full"
           viewBox="0 0 1200 1600"
           preserveAspectRatio="none"
         >
-          {ZONES.map((zone) => (
-            <path
-              key={zone.key}
-              d={smoothPath(zone.pts)}
-              strokeWidth={1.6}
-              strokeLinejoin="round"
-              vectorEffect="non-scaling-stroke"
-              style={{ fill: zone.accent, fillOpacity: 0.1, stroke: 'var(--text-soft)' }}
-            />
-          ))}
+          <defs>
+            {/* userSpaceOnUse 让所有块共用同一噪声场，位移一致才不会裂开 */}
+            <filter
+              id="map-sketch"
+              filterUnits="userSpaceOnUse"
+              primitiveUnits="userSpaceOnUse"
+              x="0"
+              y="0"
+              width="1200"
+              height="1600"
+            >
+              <feTurbulence type="fractalNoise" baseFrequency="0.012" numOctaves="3" seed="11" result="noise" />
+              <feDisplacementMap in="SourceGraphic" in2="noise" scale="9" xChannelSelector="R" yChannelSelector="G" />
+            </filter>
+          </defs>
+          <g filter="url(#map-sketch)">
+            {ZONES.map((zone) => (
+              <path
+                key={zone.key}
+                d={smoothPath(zone.pts)}
+                strokeWidth={1.2}
+                strokeLinejoin="round"
+                vectorEffect="non-scaling-stroke"
+                style={{ fill: zone.accent, fillOpacity: 0.09, stroke: 'var(--text-soft)' }}
+              />
+            ))}
+          </g>
         </svg>
 
         <div className="relative z-[1] grid gap-4 md:grid-cols-12 md:items-start">
