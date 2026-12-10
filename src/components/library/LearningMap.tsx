@@ -1,9 +1,10 @@
 'use client';
 
 /**
- * 学习地图（分区地图视图）。
+ * 学习地图（拼图式分区地图视图）。
  *
- * 把 16 章按主题分成 4 个区域错落排布，模拟地图的分区感；
+ * 把 16 章按主题分成 7 块，用紧密咬合的不规则多边形拼成一整幅图——
+ * 相邻块共享同一组边界顶点，因此没有缝隙也没有重叠，像省份拼图。
  * ch0「漏洞分类概览」单独作为顶部图例/起点卡片。
  * 点击章节节点就地展开该章条目，支持多个同时展开。
  *
@@ -15,38 +16,7 @@ import clsx from 'clsx';
 import type { LibraryListItem } from '@/data/library/types';
 import { CHAPTER_NAMES } from '@/data/library';
 
-/**
- * 生成不规则闭合"板块"轮廓。
- * 用 sin 做确定性伪随机，保证服务端与客户端渲染结果一致；
- * 半径在 45~53 波动（圆心 50），形状几乎铺满 100x100 视口，四角带缺口。
- */
-function blobPath(seed: number, points = 16): string {
-  const rand = (i: number) => {
-    const v = Math.sin(seed * 127.1 + i * 311.7) * 43758.5453;
-    return v - Math.floor(v);
-  };
-  const cx = 50;
-  const cy = 50;
-  const pts: [number, number][] = [];
-  for (let i = 0; i < points; i += 1) {
-    const ang = (i / points) * Math.PI * 2 - Math.PI / 2;
-    const r = 45 + rand(i) * 8;
-    pts.push([cx + Math.cos(ang) * r, cy + Math.sin(ang) * r]);
-  }
-  const mid = (a: [number, number], b: [number, number]): [number, number] => [
-    (a[0] + b[0]) / 2,
-    (a[1] + b[1]) / 2,
-  ];
-  const first = mid(pts[pts.length - 1], pts[0]);
-  let d = `M ${first[0].toFixed(2)},${first[1].toFixed(2)}`;
-  for (let i = 0; i < pts.length; i += 1) {
-    const cur = pts[i];
-    const nxt = pts[(i + 1) % pts.length];
-    const m = mid(cur, nxt);
-    d += ` Q ${cur[0].toFixed(2)},${cur[1].toFixed(2)} ${m[0].toFixed(2)},${m[1].toFixed(2)}`;
-  }
-  return `${d} Z`;
-}
+type Pt = [number, number];
 
 type Zone = {
   key: string;
@@ -54,10 +24,13 @@ type Zone = {
   hint: string;
   accent: string;
   chapters: number[];
-  /** 桌面端错落定位：不同列宽 + 不同起始列 + 垂直偏移，形成地形感 */
+  /** 桌面端网格定位 */
   layout: string;
-  /** 不规则板块轮廓（SVG path，viewBox 100x100） */
-  blob: string;
+  /**
+   * 多边形顶点（viewBox 1200×1600）。
+   * 相邻块共用同一组点（一段正向、一段反向），保证严格无缝拼接。
+   */
+  pts: Pt[];
 };
 
 const ZONES: Zone[] = [
@@ -68,7 +41,10 @@ const ZONES: Zone[] = [
     accent: 'var(--accent-red)',
     chapters: [1, 6],
     layout: 'md:col-start-1 md:col-span-5',
-    blob: blobPath(1),
+    pts: [
+      [0, 0], [500, 0], [516, 180], [486, 360], [500, 542],
+      [400, 524], [260, 548], [130, 520], [0, 540],
+    ],
   },
   {
     key: 'auth',
@@ -77,7 +53,10 @@ const ZONES: Zone[] = [
     accent: 'var(--accent-orange)',
     chapters: [3, 4],
     layout: 'md:col-start-6 md:col-span-7 md:mt-12',
-    blob: blobPath(2),
+    pts: [
+      [500, 0], [1200, 0], [1200, 530], [1100, 544], [950, 524],
+      [800, 546], [650, 522], [500, 542], [486, 360], [516, 180],
+    ],
   },
   {
     key: 'client',
@@ -86,7 +65,11 @@ const ZONES: Zone[] = [
     accent: 'var(--accent-cyan)',
     chapters: [2, 8],
     layout: 'md:col-start-1 md:col-span-4 md:mt-3',
-    blob: blobPath(3),
+    pts: [
+      [0, 540], [130, 520], [260, 548], [400, 524],
+      [386, 700], [414, 880], [400, 1056],
+      [260, 1080], [130, 1052], [0, 1072],
+    ],
   },
   {
     key: 'biz',
@@ -95,7 +78,11 @@ const ZONES: Zone[] = [
     accent: 'var(--accent-green)',
     chapters: [7, 5],
     layout: 'md:col-start-5 md:col-span-4 md:mt-10',
-    blob: blobPath(4),
+    pts: [
+      [400, 524], [500, 542], [650, 522], [800, 546],
+      [818, 720], [786, 900], [800, 1078],
+      [650, 1054], [500, 1074], [400, 1056], [414, 880], [386, 700],
+    ],
   },
   {
     key: 'trust',
@@ -104,7 +91,11 @@ const ZONES: Zone[] = [
     accent: 'var(--accent-purple)',
     chapters: [10, 9],
     layout: 'md:col-start-9 md:col-span-4 md:mt-2',
-    blob: blobPath(5),
+    pts: [
+      [800, 546], [950, 524], [1100, 544], [1200, 530],
+      [1200, 1062], [1100, 1076], [950, 1056], [800, 1078],
+      [786, 900], [818, 720],
+    ],
   },
   {
     key: 'host',
@@ -113,7 +104,10 @@ const ZONES: Zone[] = [
     accent: 'var(--accent-red)',
     chapters: [11, 12],
     layout: 'md:col-start-1 md:col-span-5 md:mt-8',
-    blob: blobPath(6),
+    pts: [
+      [0, 1072], [130, 1052], [260, 1080], [400, 1056], [500, 1074],
+      [484, 1250], [516, 1430], [500, 1600], [0, 1600],
+    ],
   },
   {
     key: 'frontier',
@@ -122,9 +116,14 @@ const ZONES: Zone[] = [
     accent: 'var(--accent-cyan)',
     chapters: [13, 14, 15, 16],
     layout: 'md:col-start-6 md:col-span-7 md:mt-16',
-    blob: blobPath(7),
+    pts: [
+      [500, 1074], [650, 1054], [800, 1078], [950, 1056], [1100, 1076],
+      [1200, 1062], [1200, 1600], [500, 1600], [516, 1430], [484, 1250],
+    ],
   },
 ];
+
+const toPoints = (pts: Pt[]) => pts.map(([x, y]) => `${x},${y}`).join(' ');
 
 export default function LearningMap({ items }: { items: LibraryListItem[] }) {
   const [open, setOpen] = useState<Set<number>>(() => new Set());
@@ -162,133 +161,127 @@ export default function LearningMap({ items }: { items: LibraryListItem[] }) {
         </Link>
       )}
 
-      <div className="relative rounded-xl border border-[var(--border)] p-4 md:p-6">
+      <div className="relative overflow-hidden rounded-xl border border-[var(--border)] p-4 md:p-6">
+        {/* 拼接多边形：相邻块共享顶点，严格无缝 */}
         <svg
           aria-hidden="true"
           className="pointer-events-none absolute inset-0 h-full w-full"
           viewBox="0 0 1200 1600"
           preserveAspectRatio="none"
         >
-          <defs>
-            <filter id="map-blend" x="-18%" y="-18%" width="136%" height="136%">
-              <feGaussianBlur stdDeviation="26" />
-            </filter>
-          </defs>
-          <g filter="url(#map-blend)" fill="var(--brand-500)" fillOpacity={0.08}>
-            <ellipse cx="250" cy="250" rx="310" ry="210" />
-            <ellipse cx="880" cy="285" rx="390" ry="215" />
-            <ellipse cx="200" cy="645" rx="280" ry="200" />
-            <ellipse cx="600" cy="700" rx="260" ry="205" />
-            <ellipse cx="1000" cy="640" rx="290" ry="195" />
-            <ellipse cx="250" cy="1120" rx="330" ry="230" />
-            <ellipse cx="880" cy="1270" rx="410" ry="260" />
-          </g>
-        </svg>
-        <div className="relative z-[1] grid gap-4 md:grid-cols-12 md:items-start">
-        {ZONES.map((zone) => {
-          const total = zone.chapters.reduce((n, ch) => n + (byChapter.get(ch)?.length ?? 0), 0);
-          return (
-            <section
+          {ZONES.map((zone) => (
+            <polygon
               key={zone.key}
-              aria-label={zone.name}
-              className={clsx(
-                'group relative p-6 pb-4',
-                'transition-colors duration-200 md:p-8 md:pb-6',
-                zone.layout
-              )}
-              style={{ ['--zone' as string]: zone.accent }}
-            >
-              <header className="relative z-[1] mb-4 flex flex-wrap items-baseline gap-x-2 gap-y-1 opacity-100 transition-opacity duration-200 md:opacity-0 md:group-hover:opacity-100">
-                <h3 className="u-eyebrow !mb-0 !text-[11px]" style={{ color: 'var(--zone)' }}>
-                  {zone.name}
-                </h3>
-                <span className="text-[10.5px] text-[var(--text-soft)]">
-                  {zone.hint} · {total} 条
-                </span>
-              </header>
+              points={toPoints(zone.pts)}
+              strokeWidth={3}
+              strokeLinejoin="round"
+              vectorEffect="non-scaling-stroke"
+              style={{ fill: zone.accent, fillOpacity: 0.28, stroke: 'var(--bg)' }}
+            />
+          ))}
+        </svg>
 
-              <ul className="relative z-[1] ml-1 border-l border-dashed border-[var(--border)] pl-4">
-                {zone.chapters.map((ch) => {
-                  const entries = byChapter.get(ch) ?? [];
-                  const has = entries.length > 0;
-                  const isOpen = open.has(ch);
-                  const panelId = `map-ch-${ch}`;
-                  return (
-                    <li key={ch} className="relative">
-                      <span
-                        aria-hidden="true"
-                        className="absolute -left-4 top-[21px] h-2.5 w-2.5 rounded-full border-2"
-                        style={{
-                          borderColor: has ? 'var(--zone)' : 'var(--border-soft)',
-                          background: 'var(--bg)',
-                        }}
-                      />
-                      <button
-                        type="button"
-                        onClick={() => toggle(ch)}
-                        disabled={!has}
-                        aria-expanded={has ? isOpen : undefined}
-                        aria-controls={has ? panelId : undefined}
-                        className={clsx(
-                          'flex w-full items-center gap-3 rounded-md px-3 py-2.5 text-left transition-colors',
-                          has
-                            ? 'hover:bg-[var(--bg-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--brand-500)]'
-                            : 'cursor-not-allowed opacity-50'
-                        )}
-                      >
-                        <span className="font-mono text-[11.5px] tabular-nums text-[var(--text-soft)]">
-                          {String(ch).padStart(2, '0')}
-                        </span>
-                        <span className="min-w-0 flex-1 truncate text-[14px] font-medium text-[var(--text)]">
-                          {CHAPTER_NAMES[ch]}
-                        </span>
-                        <span className="flex-shrink-0 text-[11.5px] tabular-nums text-[var(--text-soft)]">
-                          {has ? `${entries.length} 条` : '整理中'}
-                        </span>
-                        {has && (
-                          <span
-                            aria-hidden="true"
-                            className={clsx(
-                              'flex-shrink-0 text-[9px] text-[var(--text-soft)] transition-transform duration-200',
-                              isOpen && 'rotate-90'
-                            )}
-                          >
-                            ▶
-                          </span>
-                        )}
-                      </button>
+        <div className="relative z-[1] grid gap-4 md:grid-cols-12 md:items-start">
+          {ZONES.map((zone) => {
+            const total = zone.chapters.reduce((n, ch) => n + (byChapter.get(ch)?.length ?? 0), 0);
+            return (
+              <section
+                key={zone.key}
+                aria-label={zone.name}
+                className={clsx('group relative p-6 pb-4 md:p-8 md:pb-6', zone.layout)}
+                style={{ ['--zone' as string]: zone.accent }}
+              >
+                <header className="mb-4 flex flex-wrap items-baseline gap-x-2 gap-y-1 opacity-100 transition-opacity duration-200 md:opacity-0 md:group-hover:opacity-100">
+                  <h3 className="u-eyebrow !mb-0 !text-[11px]" style={{ color: 'var(--zone)' }}>
+                    {zone.name}
+                  </h3>
+                  <span className="text-[10.5px] text-[var(--text-soft)]">
+                    {zone.hint} · {total} 条
+                  </span>
+                </header>
 
-                      {has && (
-                        <div
-                          id={panelId}
+                <ul className="relative ml-1 border-l border-dashed border-[var(--border)] pl-4">
+                  {zone.chapters.map((ch) => {
+                    const entries = byChapter.get(ch) ?? [];
+                    const has = entries.length > 0;
+                    const isOpen = open.has(ch);
+                    const panelId = `map-ch-${ch}`;
+                    return (
+                      <li key={ch} className="relative">
+                        <span
+                          aria-hidden="true"
+                          className="absolute -left-4 top-[21px] h-2.5 w-2.5 rounded-full border-2"
+                          style={{
+                            borderColor: has ? 'var(--zone)' : 'var(--border-soft)',
+                            background: 'var(--bg)',
+                          }}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => toggle(ch)}
+                          disabled={!has}
+                          aria-expanded={has ? isOpen : undefined}
+                          aria-controls={has ? panelId : undefined}
                           className={clsx(
-                            'grid transition-[grid-template-rows] duration-300 ease-out',
-                            isOpen ? 'grid-rows-[1fr]' : 'grid-rows-[0fr]'
+                            'flex w-full items-center gap-3 rounded-md px-3 py-2.5 text-left transition-colors',
+                            has
+                              ? 'hover:bg-[var(--bg-hover)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--brand-500)]'
+                              : 'cursor-not-allowed opacity-50'
                           )}
                         >
-                          <div className="overflow-hidden">
-                            <ul className="mb-1 ml-2 space-y-0.5 border-l border-[var(--border-soft)] pl-3">
-                              {entries.map((e) => (
-                                <li key={e.id}>
-                                  <Link
-                                    href={`/library/${e.id}`}
-                                    className="block rounded px-2 py-1 text-[12px] leading-snug text-[var(--brand-500)] transition-colors hover:bg-[var(--bg-hover)] hover:underline"
-                                  >
-                                    {e.title}
-                                  </Link>
-                                </li>
-                              ))}
-                            </ul>
+                          <span className="font-mono text-[11.5px] tabular-nums text-[var(--text-soft)]">
+                            {String(ch).padStart(2, '0')}
+                          </span>
+                          <span className="min-w-0 flex-1 truncate text-[14px] font-medium text-[var(--text)]">
+                            {CHAPTER_NAMES[ch]}
+                          </span>
+                          <span className="flex-shrink-0 text-[11.5px] tabular-nums text-[var(--text-soft)]">
+                            {has ? `${entries.length} 条` : '整理中'}
+                          </span>
+                          {has && (
+                            <span
+                              aria-hidden="true"
+                              className={clsx(
+                                'flex-shrink-0 text-[9px] text-[var(--text-soft)] transition-transform duration-200',
+                                isOpen && 'rotate-90'
+                              )}
+                            >
+                              ▶
+                            </span>
+                          )}
+                        </button>
+
+                        {has && (
+                          <div
+                            id={panelId}
+                            className={clsx(
+                              'grid transition-[grid-template-rows] duration-300 ease-out',
+                              isOpen ? 'grid-rows-[1fr]' : 'grid-rows-[0fr]'
+                            )}
+                          >
+                            <div className="overflow-hidden">
+                              <ul className="mb-1 ml-2 space-y-0.5 border-l border-[var(--border-soft)] pl-3">
+                                {entries.map((e) => (
+                                  <li key={e.id}>
+                                    <Link
+                                      href={`/library/${e.id}`}
+                                      className="block rounded px-2 py-1 text-[12px] leading-snug text-[var(--brand-500)] transition-colors hover:bg-[var(--bg-hover)] hover:underline"
+                                    >
+                                      {e.title}
+                                    </Link>
+                                  </li>
+                                ))}
+                              </ul>
+                            </div>
                           </div>
-                        </div>
-                      )}
-                    </li>
-                  );
-                })}
-              </ul>
-            </section>
-          );
-        })}
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              </section>
+            );
+          })}
         </div>
       </div>
     </div>
