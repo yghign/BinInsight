@@ -255,8 +255,6 @@
 html, body {
   padding: 0;
   margin: 0;
-  /* 学习地图用 100vw 全宽出血，这里吞掉横向溢出，避免出现横向滚动条 */
-  overflow-x: hidden;
   background: var(--bg);
   color: var(--text);
   font-size: 16px;

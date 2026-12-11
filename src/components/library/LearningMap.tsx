@@ -182,7 +182,7 @@ export default function LearningMap({ items }: { items: LibraryListItem[] }) {
         </Link>
       )}
 
-      <div className="relative left-1/2 w-screen -translate-x-1/2 overflow-hidden p-3 md:p-5">
+      <div className="relative -mx-5 overflow-hidden p-3 sm:-mx-8 md:p-5">
         {/* 拼接曲线：相邻块共享点序列，严格无缝；feDisplacementMap 加手绘抖动 */}
         <svg
           aria-hidden="true"
